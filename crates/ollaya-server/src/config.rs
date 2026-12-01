@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use ollaya_api::KeepAlive;
 use ollaya_api::host::{Host, InvalidHost};
+use ollaya_registry::ModelName;
 
 /// The version `/api/version` reports: the release build's, else the crate's.
 pub const VERSION: &str = match option_env!("OLLAYA_BUILD_VERSION") {
@@ -37,6 +38,10 @@ pub struct ServerConfig {
     pub origins: Vec<String>,
     /// `OLLAYA_LOG_DIR`: when set, the daemon logs to `<dir>/server.log` instead of stderr.
     pub log_dir: Option<PathBuf>,
+    /// `OLLAYA_PRELOAD`: models to load with `keep_alive: -1` right after start, in order.
+    pub preload: Vec<String>,
+    /// `OLLAYA_READ_ONLY`: HTTP requests that change the model store answer `403 READ_ONLY`.
+    pub read_only: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -96,9 +101,38 @@ impl ServerConfig {
                 })
                 .transpose()
         };
+        let flag = |name: &'static str| -> Result<bool, ConfigError> {
+            match var(name).map(|v| v.to_ascii_lowercase()).as_deref() {
+                None | Some("0" | "false" | "no" | "off") => Ok(false),
+                Some("1" | "true" | "yes" | "on") => Ok(true),
+                Some(v) => Err(invalid(
+                    name,
+                    v,
+                    "expected 1, true, yes or on, or 0, false, no or off".into(),
+                )),
+            }
+        };
         let count = |name: &'static str, default: usize| -> Result<usize, ConfigError> {
             Ok(positive(name)?.unwrap_or(default))
         };
+        let list = |name: &str| -> Vec<String> {
+            var(name)
+                .map(|v| {
+                    v.split(',')
+                        .map(|item| item.trim().to_owned())
+                        .filter(|item| !item.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let preload = list("OLLAYA_PRELOAD");
+        if let Some(bad) = preload.iter().find(|m| ModelName::parse(m).is_err()) {
+            return Err(invalid(
+                "OLLAYA_PRELOAD",
+                bad,
+                "expected model names separated by commas".into(),
+            ));
+        }
         let host = Host::parse(&var("OLLAYA_HOST").unwrap_or_default())?;
         let models = var("OLLAYA_MODELS")
             .map(PathBuf::from)
@@ -149,15 +183,10 @@ impl ServerConfig {
             device,
             threads: positive("OLLAYA_THREADS")?,
             api_key: var("OLLAYA_API_KEY"),
-            origins: var("OLLAYA_ORIGINS")
-                .map(|v| {
-                    v.split(',')
-                        .map(|o| o.trim().to_owned())
-                        .filter(|o| !o.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default(),
+            origins: list("OLLAYA_ORIGINS"),
             log_dir: var("OLLAYA_LOG_DIR").map(PathBuf::from),
+            preload,
+            read_only: flag("OLLAYA_READ_ONLY")?,
         })
     }
 }
@@ -187,6 +216,29 @@ mod tests {
         assert_eq!(c.threads, None);
         assert!(c.api_key.is_none() && c.origins.is_empty());
         assert!(c.log_dir.is_none());
+        assert!(c.preload.is_empty());
+        assert!(!c.read_only);
+    }
+
+    #[test]
+    fn read_only_is_a_flag() {
+        for on in ["1", "true", "TRUE", " yes ", "on"] {
+            assert!(with(&[("OLLAYA_READ_ONLY", on)]).unwrap().read_only, "{on}");
+        }
+        for off in ["", "0", "false", "No", "off"] {
+            assert!(
+                !with(&[("OLLAYA_READ_ONLY", off)]).unwrap().read_only,
+                "{off}"
+            );
+        }
+        assert!(with(&[("OLLAYA_READ_ONLY", "maybe")]).is_err());
+    }
+
+    #[test]
+    fn preload_is_a_list_of_model_names() {
+        let c = with(&[("OLLAYA_PRELOAD", " laya:en , laya:multilingual,")]).unwrap();
+        assert_eq!(c.preload, ["laya:en", "laya:multilingual"]);
+        assert!(with(&[("OLLAYA_PRELOAD", "laya:en,Not A Name!")]).is_err());
     }
 
     #[test]
@@ -206,6 +258,7 @@ mod tests {
                 "https://*.example.com, chrome-extension://*",
             ),
             ("OLLAYA_LOG_DIR", "/var/log/ollaya"),
+            ("OLLAYA_READ_ONLY", "1"),
         ])
         .unwrap();
         assert_eq!(c.host.bind_addr(), "0.0.0.0:9000");
@@ -218,6 +271,7 @@ mod tests {
         assert_eq!(c.api_key.as_deref(), Some("secret"));
         assert_eq!(c.origins, ["https://*.example.com", "chrome-extension://*"]);
         assert_eq!(c.log_dir, Some(PathBuf::from("/var/log/ollaya")));
+        assert!(c.read_only);
     }
 
     #[test]

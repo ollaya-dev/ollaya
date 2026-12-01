@@ -21,6 +21,7 @@ use ollaya_registry::{ModelName, Store};
 use ollaya_server::config::ServerConfig;
 use ollaya_server::http::{RunnerLaunch, build, serve_on};
 use serde_json::{Value, json};
+use tracing_subscriber::EnvFilter;
 
 // ------------------------------------------------------------------------------------------------
 // The fake runner
@@ -219,23 +220,32 @@ fn add_model(store: &Store, name: &str, languages: &[&str], fake: Value) {
 
 /// A GGUF model, which runs on llama.cpp: the GGUF file and its decision layer.
 fn add_gguf_model(store: &Store, name: &str, fake: Value) {
+    add_gguf_media_model(store, name, fake, false, false);
+}
+
+/// A GGUF model with a projector (`vision`), and audio opted in (`audio`).
+fn add_gguf_media_model(store: &Store, name: &str, fake: Value, vision: bool, audio: bool) {
     let config = json!({"model_format": "gguf", "family": "winnow", "layout": "winnow-v1",
         "parameter_size": "4B", "description": format!("{name} for tests"), "license": "Apache-2.0"});
-    let decision =
-        json!({"engine": "llama", "family": "winnow", "layout": "winnow-v1", "fake": fake});
+    let decision = json!({"engine": "llama", "family": "winnow", "layout": "winnow-v1",
+        "llama": {"audio": audio}, "fake": fake});
+    let mut layers = vec![
+        blob(store, media::GGUF, format!("{name} gguf").as_bytes(), None),
+        blob(
+            store,
+            media::DECISION,
+            decision.to_string().as_bytes(),
+            None,
+        ),
+    ];
+    if vision {
+        layers.push(blob(store, media::MMPROJ, b"projector", None));
+    }
     let manifest = Manifest {
         schema_version: 2,
         media_type: MANIFEST_V2.into(),
         config: blob(store, media::CONFIG, config.to_string().as_bytes(), None),
-        layers: vec![
-            blob(store, media::GGUF, format!("{name} gguf").as_bytes(), None),
-            blob(
-                store,
-                media::DECISION,
-                decision.to_string().as_bytes(),
-                None,
-            ),
-        ],
+        layers,
     };
     let name = ModelName::parse(name).unwrap();
     store
@@ -614,13 +624,19 @@ async fn decide_routes_answers_and_unloads() {
         ),
         serde_json::from_value(triage()).ok(),
     );
-    req.extras = vec![ollaya_api::Extra::Laya];
+    req.extras = vec![ollaya_api::Extra::Laya, ollaya_api::Extra::Logits];
     req.keep_alive = Some(KeepAlive::Forever);
     let tr = d.client.decide(&req).await.unwrap();
     assert_eq!(tr.model, "laya:multilingual");
     assert_eq!(tr.routing.as_ref().unwrap().route, "multilingual");
     let laya = tr.answers["department"].laya.as_ref().unwrap();
     assert_eq!(laya.act_probability.map(|p| p > 0.5), Some(true));
+    // The option logits before the temperature, one per option.
+    for (qid, a) in &tr.answers {
+        let logits = a.logits.as_ref().unwrap();
+        let options = req.questions.as_ref().unwrap()[qid].num_options();
+        assert_eq!(logits.len(), options, "{qid}");
+    }
 
     let ps = d.client.ps().await.unwrap();
     let names: Vec<&str> = ps.models.iter().map(|m| m.name.as_str()).collect();
@@ -725,6 +741,92 @@ async fn metrics_show_queue_depth_decisions_and_timings() {
     d.stop().await;
 }
 
+async fn preload_loads_models_before_ready() {
+    let ready = |d: &Daemon| {
+        let url = d.url("/api/ready");
+        async move { http().get(url).send().await.unwrap().status().as_u16() }
+    };
+    let plain = Daemon::laya().await;
+    assert_eq!(
+        ready(&plain).await,
+        200,
+        "nothing to preload: ready at once"
+    );
+    plain.stop().await;
+
+    let d = Daemon::start(
+        |dir| {
+            let store = Store::open(dir).unwrap();
+            add_model(&store, "slow:latest", &["en"], json!({"load_ms": 500}));
+        },
+        |c| c.preload = vec!["slow".into(), "nope:missing".into()],
+    )
+    .await;
+    let mut statuses = vec![ready(&d).await];
+    while statuses.last() != Some(&200) && statuses.len() < 300 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        statuses.push(ready(&d).await);
+    }
+    assert_eq!(statuses.first(), Some(&503), "{statuses:?}");
+    assert_eq!(
+        statuses.last(),
+        Some(&200),
+        "a failed preload does not block readiness"
+    );
+    let loaded = d.client.ps().await.unwrap();
+    assert_eq!(loaded.models.len(), 1, "{loaded:?}");
+    let r = d
+        .client
+        .decide(&DecideRequest::new(
+            "slow",
+            json!("Refund me, please."),
+            Some(serde_json::from_value(triage()).unwrap()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.load_duration, 0, "warm right after ready");
+    let kept = d.client.ps().await.unwrap();
+    assert_eq!(
+        kept.models[0].expires_at, None,
+        "a request without keep_alive leaves a preloaded model loaded: {kept:?}"
+    );
+    d.stop().await;
+}
+
+async fn a_passed_deadline_skips_the_decision() {
+    let d = Daemon::start(
+        |dir| {
+            let store = Store::open(dir).unwrap();
+            add_model(&store, "slow:latest", &["en"], json!({"load_ms": 400}));
+        },
+        |_| {},
+    )
+    .await;
+    let body = json!({"model": "slow", "state": "Refund me.",
+                      "questions": {"refund": {"type": "noul", "instructions": "Refund?"}}})
+    .to_string();
+    let send = |timeout: &str| {
+        http()
+            .post(d.url("/v1/systemone"))
+            .header("x-ollaya-timeout-ms", timeout)
+            .body(body.clone())
+            .send()
+    };
+    let late = send("100").await.unwrap();
+    assert_eq!(late.status().as_u16(), 504);
+    let late: Value = late.json().await.unwrap();
+    assert_eq!(late["code"], "DEADLINE_EXCEEDED", "{late}");
+    let bad = send("soon").await.unwrap();
+    assert_eq!(bad.status().as_u16(), 422);
+    let ok = send("10000").await.unwrap();
+    assert_eq!(
+        ok.status().as_u16(),
+        200,
+        "loaded now, well within the deadline"
+    );
+    d.stop().await;
+}
+
 async fn systemone_is_typesafe_shaped() {
     let d = Daemon::laya().await;
     let (status, headers, body) = post_raw(
@@ -737,6 +839,13 @@ async fn systemone_is_typesafe_shaped() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert!(headers.contains_key("x-typesafe-request-id"));
+    let nanos = |name: &str| -> u64 { headers[name].to_str().unwrap().parse().unwrap() };
+    let (eval, load, total) = (
+        nanos("x-ollaya-eval-duration"),
+        nanos("x-ollaya-load-duration"),
+        nanos("x-ollaya-total-duration"),
+    );
+    assert!(eval > 0 && total >= eval + load, "{eval} {load} {total}");
     let keys: Vec<&String> = body.as_object().unwrap().keys().collect();
     assert_eq!(keys, ["model", "answers", "usage"]);
     assert_eq!(body["model"], "laya:en");
@@ -831,6 +940,20 @@ async fn model_specific_errors() {
         |c| c.load_timeout = Duration::from_secs(30),
     )
     .await;
+    // Media the model cannot read are refused before it loads: `broken` would fail to load.
+    for (field, what) in [("images", "images"), ("audio", "audio")] {
+        let (status, _, body) = post_raw(
+            &d.url("/api/decide"),
+            json!({"model": "broken", "state": "x", "questions": triage(), field: ["AAAA"]})
+                .to_string(),
+        )
+        .await;
+        assert_eq!(status, 422, "{body}");
+        assert_eq!(
+            body["detail"][0]["msg"],
+            format!("broken:latest does not read {what}")
+        );
+    }
     // About 1 MB of stderr before the runner announces itself: the load must not stall on a
     // full pipe.
     d.client.load("chatty", None).await.unwrap();
@@ -923,6 +1046,16 @@ async fn auth_origin_and_host() {
     .await;
     // Liveness needs no key.
     assert_eq!(http().get(d.url("/")).send().await.unwrap().status(), 200);
+    assert_eq!(
+        http()
+            .get(d.url("/api/ready"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200,
+        "a health check reads readiness without the key"
+    );
     let r = http().get(d.url("/api/tags")).send().await.unwrap();
     assert_eq!(r.status(), 401);
     assert_eq!(r.headers()["www-authenticate"], "Bearer");
@@ -1695,6 +1828,7 @@ async fn presets_create_show_decide_delete() {
         name: name.into(),
         questions: serde_json::from_value(triage()).unwrap(),
         description: Some("Ticket routing".into()),
+        state: None,
     };
     d.client.create_preset(&create("my-triage")).await.unwrap();
     // A built-in name, or one that is not a file name, is a 422 on `name`.
@@ -1736,6 +1870,39 @@ async fn presets_create_show_decide_delete() {
     let mut both = DecideRequest::new("laya", state.clone(), serde_json::from_value(triage()).ok());
     both.preset = Some("my-triage".into());
     assert_eq!(api_err(d.client.decide(&both).await.unwrap_err()).0, 422);
+
+    // A state template takes plain text; `requires` picks the questions a state can answer.
+    d.client
+        .create_preset(&ollaya_api::CreatePresetRequest {
+            name: "shaped".into(),
+            questions: serde_json::from_value(json!({
+                "refund": {"type": "noul", "instructions": "Asks for a refund.", "requires": ["ticket"]},
+                "urgency": {"type": "score", "criteria": ["low", "high"], "requires": ["ticket", "plan"]},
+            }))
+            .unwrap(),
+            description: None,
+            state: Some(json!({"ticket": "{text}"})),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        d.client.show_preset("shaped").await.unwrap().state,
+        Some(json!({"ticket": "{text}"}))
+    );
+    let mut shaped = DecideRequest::new("laya", json!("I want my money back"), None);
+    shaped.preset = Some("shaped".into());
+    let r = d.client.decide(&shaped).await.unwrap();
+    assert_eq!(r.answers.keys().collect::<Vec<_>>(), ["refund"]);
+    shaped.state = Some(json!({"ticket": "refund please", "plan": "pro"}));
+    assert_eq!(d.client.decide(&shaped).await.unwrap().answers.len(), 2);
+    shaped.state = Some(json!({"other": 1}));
+    let (status, body) = api_err(d.client.decide(&shaped).await.unwrap_err());
+    assert_eq!(
+        (status, body.detail.unwrap()[0].path()),
+        (422, "state".into())
+    );
+    d.client.delete_preset("shaped").await.unwrap();
+
     req.preset = Some("nope".into());
     let (status, body) = api_err(d.client.decide(&req).await.unwrap_err());
     assert_eq!((status, body.code), (404, ollaya_api::ErrorCode::NotFound));
@@ -1760,6 +1927,8 @@ async fn gguf_runner_that_dies_on_the_gpu_restarts_on_the_cpu() {
             let store = Store::open(dir).unwrap();
             add_gguf_model(&store, "fragile:latest", json!({"abort_unless_cpu": true}));
             add_gguf_model(&store, "broken:latest", json!({"fail_load": true}));
+            add_gguf_media_model(&store, "sees:latest", json!({}), true, false);
+            add_gguf_media_model(&store, "hears:latest", json!({}), true, true);
         },
         |c| {
             c.device = "auto".into();
@@ -1779,7 +1948,365 @@ async fn gguf_runner_that_dies_on_the_gpu_restarts_on_the_cpu() {
     let (status, body) = api_err(d.client.load("broken", None).await.unwrap_err());
     assert_eq!(status, 500, "{body:?}");
     assert!(body.error.contains("cannot load this model"), "{body:?}");
+    // The media a model reads, as clients discover them.
+    for (name, caps) in [
+        ("broken", &["choice", "score", "noul"][..]),
+        ("sees", &["choice", "score", "noul", "vision"]),
+        ("hears", &["choice", "score", "noul", "vision", "audio"]),
+    ] {
+        assert_eq!(d.client.show(name).await.unwrap().capabilities, caps);
+    }
     d.stop().await;
+}
+
+async fn read_only_refuses_store_changes() {
+    let d = Daemon::start(laya_store, |c| c.read_only = true).await;
+    let read_only = |e: ClientError, what: &str| {
+        let (status, body) = api_err(e);
+        assert_eq!((status, &body.code), (403, &ErrorCode::ReadOnly), "{what}");
+        assert!(body.error.contains("read-only"), "{what}: {}", body.error);
+    };
+    read_only(
+        d.client
+            .pull(&PullRequest::new("laya:multilingual"), |_| {})
+            .await
+            .unwrap_err(),
+        "pull",
+    );
+    let create = serde_json::from_value(json!({"model": "mine", "from": "laya:en"})).unwrap();
+    read_only(
+        d.client.create(&create, |_| {}).await.unwrap_err(),
+        "create",
+    );
+    read_only(d.client.copy("laya:en", "mine").await.unwrap_err(), "copy");
+    read_only(d.client.delete("laya:en").await.unwrap_err(), "delete");
+    let preset = ollaya_api::CreatePresetRequest {
+        name: "my-triage".into(),
+        questions: serde_json::from_value(triage()).unwrap(),
+        description: None,
+        state: None,
+    };
+    read_only(
+        d.client.create_preset(&preset).await.unwrap_err(),
+        "create preset",
+    );
+    read_only(
+        d.client.delete_preset("my-triage").await.unwrap_err(),
+        "delete preset",
+    );
+    for path in ["/api/push", "/api/blobs/sha256:00"] {
+        let (status, _, body) = post_raw(&d.url(path), "{}").await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (403, Some("READ_ONLY")),
+            "{path}"
+        );
+    }
+
+    // Nothing changed, and everything that only reads or decides still works.
+    let tags = d.client.tags().await.unwrap();
+    let mut names: Vec<_> = tags.models.iter().map(|m| m.name.as_str()).collect();
+    names.sort_unstable();
+    assert!(
+        names.contains(&"laya:en") && !names.contains(&"mine:latest"),
+        "{names:?}"
+    );
+    d.client.show("laya:en").await.unwrap();
+    d.client.presets().await.unwrap();
+    d.client.version().await.unwrap();
+    let answer = d
+        .client
+        .decide(&DecideRequest::new(
+            "laya:en",
+            json!("Hi, how much would we save by switching to the annual plan?"),
+            serde_json::from_value(triage()).ok(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(answer.model, "laya:en");
+    assert!(!d.client.ps().await.unwrap().models.is_empty());
+    d.stop().await;
+}
+
+// ------------------------------------------------------------------------------------------------
+// The log guard: the daemon never logs request content
+
+/// The content fields of a request. Each one gets its own marker.
+const CONTENT: [&str; 14] = [
+    "state",
+    "state key",
+    "state value",
+    "question id",
+    "instructions",
+    "choice option",
+    "choice description",
+    "score label",
+    "noul when_true",
+    "noul when_false",
+    "type tag",
+    "image",
+    "preset description",
+    "model description",
+];
+
+/// The marker of a content field: an unusual word with a non-ASCII letter and a quote, so that
+/// its escaped forms differ from the plain one.
+fn marker(field: &str) -> String {
+    let i = CONTENT.iter().position(|f| *f == field).unwrap();
+    format!("Kq{i:02}zx{i:02}é\"j{i:02}W")
+}
+
+/// What a log line must not hold for `marker`: the marker and each 6-character part of it, plain
+/// and escaped as Rust's `{:?}`, Rust's `escape_default` and ASCII-only JSON write them.
+fn needles(marker: &str) -> Vec<String> {
+    let chars: Vec<char> = marker.chars().collect();
+    let parts = std::iter::once(marker.to_owned()).chain(chars.windows(6).map(String::from_iter));
+    parts
+        .flat_map(|p| {
+            let debug = format!("{p:?}");
+            let ascii_json: String = p
+                .chars()
+                .map(|c| match c {
+                    '"' => "\\\"".to_owned(),
+                    c if c.is_ascii() => c.to_string(),
+                    c => format!("\\u{:04x}", c as u32),
+                })
+                .collect();
+            [
+                debug[1..debug.len() - 1].to_owned(),
+                p.escape_default().to_string(),
+                ascii_json,
+                p,
+            ]
+        })
+        .collect()
+}
+
+/// The lines of `log` that hold a marker in any letter case, with each marker shown as the name
+/// of its field.
+fn leaks(log: &str) -> Vec<String> {
+    let needles: Vec<(&str, Vec<String>)> = CONTENT
+        .iter()
+        .map(|field| (*field, needles(&marker(field))))
+        .collect();
+    let lower: Vec<(&str, Vec<String>)> = needles
+        .iter()
+        .map(|(field, ns)| (*field, ns.iter().map(|n| n.to_lowercase()).collect()))
+        .collect();
+    log.lines()
+        .filter(|line| {
+            let line = line.to_lowercase();
+            lower
+                .iter()
+                .flat_map(|(_, ns)| ns)
+                .any(|n| line.contains(n))
+        })
+        .map(|line| {
+            let mut shown = line.to_owned();
+            for (field, ns) in &needles {
+                for n in ns {
+                    for form in [n.clone(), n.to_lowercase(), n.to_uppercase()] {
+                        shown = shown.replace(&form, &format!("<{field}>"));
+                    }
+                }
+            }
+            shown
+        })
+        .collect()
+}
+
+/// What the daemon logs while a capture runs: its events and `log` records, its runners'
+/// standard error (which it logs), and panic messages.
+static CAPTURED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn capture(text: &str) {
+    if let Some(log) = CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        log.push_str(text);
+    }
+}
+
+struct CaptureWriter;
+
+impl std::io::Write for CaptureWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        capture(&String::from_utf8_lossy(buf));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Each route that takes content, with a marker in each content field, in requests that succeed,
+/// fail validation, are not JSON, name an unknown model, or make a runner fail.
+async fn send_content() {
+    let m = marker;
+    let d = Daemon::start(
+        |dir| {
+            laya_store(dir);
+            let store = Store::open(dir).unwrap();
+            add_model(&store, "broken:latest", &["en"], json!({"fail_load": true}));
+            // A preset file that no longer parses: from another version, or edited by hand.
+            let file = json!({"description": m("preset description"), "questions": {
+                m("question id"): {"type": "score", "instructions": m("instructions"),
+                                   "criteria": m("score label")}}});
+            std::fs::create_dir_all(dir.join("presets")).unwrap();
+            std::fs::write(dir.join("presets/broken.json"), file.to_string()).unwrap();
+        },
+        |_| {},
+    )
+    .await;
+    let questions = json!({
+        m("question id"): {"type": "choice", "instructions": m("instructions"),
+                           "criteria": {m("choice option"): m("choice description"), "other": "Else"}},
+        "urgency": {"type": "score", "instructions": m("instructions"),
+                    "criteria": [m("score label"), "high"]},
+        "refund": {"type": "noul", "instructions": m("instructions"),
+                   "criteria": {"when_true": m("noul when_true"), "when_false": m("noul when_false")}},
+    });
+    let invalid = json!({
+        m("question id"): {"type": m("type tag"), "instructions": m("instructions")},
+        "urgency": {"type": "score", "criteria": m("score label")},
+    });
+    let object_state = json!({m("state key"): m("state value")});
+    let not_json = |body: Value| {
+        let text = body.to_string();
+        text[..text.len() - 1].to_owned() + ", "
+    };
+    let mut cases: Vec<(&str, String, u16)> = Vec::new();
+    for route in ["/api/decide", "/v1/systemone", "/v1/decisions"] {
+        let ok = json!({"model": "laya", "state": m("state"), "questions": questions});
+        cases.extend([
+            (route, ok.to_string(), 200),
+            (route, not_json(ok), 400),
+            (
+                route,
+                json!({"model": "laya:en", "state": object_state, "questions": questions})
+                    .to_string(),
+                200,
+            ),
+            (
+                route,
+                json!({"model": "laya", "state": m("state"), "questions": invalid,
+                       "images": [m("image")]})
+                .to_string(),
+                422,
+            ),
+            (
+                route,
+                json!({"model": "nope", "state": m("state"), "questions": questions}).to_string(),
+                404,
+            ),
+            // The fake runner fails a state with CRASH in it.
+            (
+                route,
+                json!({"model": "laya:en", "state": format!("CRASH {}", m("state")),
+                       "questions": questions})
+                .to_string(),
+                500,
+            ),
+            (
+                route,
+                json!({"model": "broken", "state": m("state"), "questions": questions}).to_string(),
+                500,
+            ),
+        ]);
+    }
+    let preset = json!({"name": "mine", "description": m("preset description"),
+                        "questions": questions});
+    let create = json!({"model": "mine", "from": "laya:en", "questions": questions,
+                        "description": m("model description"), "stream": false});
+    cases.extend([
+        ("/api/presets/create", preset.to_string(), 200),
+        ("/api/presets/create", not_json(preset), 400),
+        (
+            "/api/presets/create",
+            json!({"name": "mine", "description": m("preset description"), "questions": invalid})
+                .to_string(),
+            422,
+        ),
+        (
+            "/api/decide",
+            json!({"model": "laya", "state": m("state"), "preset": "mine"}).to_string(),
+            200,
+        ),
+        (
+            "/api/decide",
+            json!({"model": "laya", "state": m("state"), "preset": "broken"}).to_string(),
+            500,
+        ),
+        (
+            "/api/presets/show",
+            json!({"name": "broken"}).to_string(),
+            500,
+        ),
+        ("/api/create", create.to_string(), 200),
+        ("/api/create", not_json(create), 400),
+        (
+            "/api/create",
+            json!({"model": "mine2", "from": "laya:en", "questions": invalid,
+                   "description": m("model description")})
+            .to_string(),
+            422,
+        ),
+    ]);
+    for (route, body, want) in cases {
+        let (status, _, _) = post_raw(&d.url(route), body).await;
+        // The body is left out: it can quote the markers.
+        assert_eq!(status, want, "{route}");
+    }
+    // Listing the presets reads the file that no longer parses.
+    let r = http().get(d.url("/api/presets")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    d.stop().await;
+}
+
+/// The daemon's log holds no request content, at the default level (`info`) and at the most
+/// verbose one (`trace`).
+async fn logs_hold_no_request_content() {
+    // The check itself: a short part of a marker, in any letter case or escaped form, is a leak.
+    let m = marker("instructions");
+    let part: String = m.chars().skip(2).take(6).collect();
+    for line in [
+        format!("x {part} y"),
+        m.to_uppercase(),
+        format!("{m:?}"),
+        m.escape_default().to_string(),
+        m.replace('é', "\\u00E9").replace('"', "\\\""),
+    ] {
+        assert_eq!(leaks(&line).len(), 1, "{line}");
+    }
+    assert!(leaks("Kq04 zx04").is_empty());
+
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter("trace")
+        .with_ansi(false)
+        .with_writer(|| CaptureWriter)
+        .with_filter_reloading();
+    let level = builder.reload_handle();
+    // Also sends `log` records to the capture, at every level.
+    builder.init();
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        capture(&format!("{info}\n"));
+        previous(info);
+    }));
+    let mut leaked = Vec::new();
+    for filter in ["info", "trace"] {
+        level.reload(EnvFilter::new(filter)).unwrap();
+        *CAPTURED.lock().unwrap() = Some(String::new());
+        send_content().await;
+        let log = CAPTURED.lock().unwrap().take().unwrap();
+        assert!(!log.is_empty(), "nothing captured at {filter}");
+        leaked.extend(leaks(&log).into_iter().map(|l| format!("at {filter}: {l}")));
+    }
+    level.reload(EnvFilter::new("off")).unwrap();
+    assert!(
+        leaked.is_empty(),
+        "request content in the log:\n{}",
+        leaked.join("\n")
+    );
 }
 
 fn main() {
@@ -1797,6 +2324,8 @@ fn main() {
         tags_show_ps_and_v1_models,
         decide_routes_answers_and_unloads,
         metrics_show_queue_depth_decisions_and_timings,
+        preload_loads_models_before_ready,
+        a_passed_deadline_skips_the_decision,
         systemone_is_typesafe_shaped,
         systemone_rejects_truncated_state,
         model_specific_errors,
@@ -1810,6 +2339,8 @@ fn main() {
         show_modelfile_keeps_a_multi_line_description,
         gguf_runner_that_dies_on_the_gpu_restarts_on_the_cpu,
         presets_create_show_decide_delete,
+        read_only_refuses_store_changes,
+        logs_hold_no_request_content,
     ];
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (mut passed, mut failed) = (0, Vec::new());

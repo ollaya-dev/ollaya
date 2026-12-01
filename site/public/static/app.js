@@ -1,6 +1,7 @@
 // Ollaya site — small progressive enhancements. No dependencies.
 // Every page works without this file; it adds search filtering, the navbar typeahead,
-// tabs, copy buttons, relative dates, the mobile menu scroll lock and the home page rail.
+// tabs, copy buttons, relative dates, the mobile menu scroll lock, the home page rail and its
+// looping demo.
 ;(() => {
   'use strict'
 
@@ -341,4 +342,106 @@
       if (section) observer.observe(section)
     })
   }
+
+  // --- Looping demos: play the one on screen, pause it off screen -----------------------------
+  // Each video ships with only its poster (the finished frame), so without this file the still
+  // shows. Under reduced motion it starts paused; the button pauses and plays it either way.
+  $$('[data-loops]').forEach((fig) => {
+    const videos = $$('video[data-loop]', fig)
+    // One button per cut, each on its own video; they share one state
+    const toggles = $$('[data-loops-toggle]', fig)
+    if (!videos.length || !toggles.length || !('IntersectionObserver' in window)) return
+    let paused = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    let onScreen = false
+    const sync = () => {
+      // Only the cut the layout shows ever loads: the other stays display:none and preload="none"
+      videos.forEach((v) => {
+        if (!paused && onScreen && isVisible(v)) v.play().catch(() => {})
+        else v.pause()
+      })
+      toggles.forEach((toggle) => {
+        $('[data-when="playing"]', toggle).hidden = paused
+        $('[data-when="paused"]', toggle).hidden = !paused
+        $('[data-loops-label]', toggle).textContent = paused ? 'Play the animation' : 'Pause the animation'
+      })
+    }
+    new IntersectionObserver((entries) => {
+      onScreen = entries[entries.length - 1].isIntersecting
+      sync()
+    }).observe(fig)
+    // A cut that the layout shows or hides changes size, so this follows the breakpoint
+    if ('ResizeObserver' in window) {
+      const sizes = new ResizeObserver(sync)
+      videos.forEach((v) => sizes.observe(v))
+    }
+    toggles.forEach((toggle) => {
+      toggle.addEventListener('click', () => {
+        paused = !paused
+        sync()
+      })
+      toggle.hidden = false
+    })
+    sync()
+  })
+
+  // --- Ollaya Cloud account: "Sign in" becomes the visitor's menu when they are signed in -----------------
+  // Ollaya Cloud's sign-in service answers under /dashboard on this host; its session cookie (Path=/dashboard) goes
+  // only with that request. The answer is kept in sessionStorage for a few minutes, so a visitor who is not signed
+  // in does not ask on every page. Pressing Sign in forgets it, so the page asks again after the sign-in.
+  ;(() => {
+    if (!$('[data-account-out]')) return
+    const KEY = 'ollaya.account'
+    const TTL = 5 * 60 * 1000
+    const forget = () => {
+      try {
+        sessionStorage.removeItem(KEY)
+      } catch {}
+    }
+    const closeMenu = () => $('[data-account-menu]')?.removeAttribute('open')
+    const show = (user) => {
+      $$('[data-account-out]').forEach((n) => (n.hidden = !!user))
+      $$('[data-account-in]').forEach((n) => (n.hidden = !user))
+      $$('[data-account-email]').forEach((n) => (n.textContent = user?.email ?? ''))
+    }
+    $$('[data-sign-in]').forEach((a) => a.addEventListener('click', forget))
+    $$('[data-sign-out]').forEach((b) =>
+      b.addEventListener('click', async () => {
+        b.disabled = true
+        await fetch('/dashboard/api/auth/sign-out', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: '{}',
+        }).catch(() => null)
+        forget()
+        show(null)
+        closeMenu()
+        b.disabled = false
+        document.dispatchEvent(new CustomEvent('ollaya:signed-out'))
+      }),
+    )
+    // The menu closes on a click outside it and on Escape.
+    document.addEventListener('click', (e) => {
+      const menu = $('[data-account-menu]')
+      if (menu?.open && !menu.contains(e.target)) closeMenu()
+    })
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeMenu()
+    })
+    let cached
+    try {
+      cached = JSON.parse(sessionStorage.getItem(KEY) ?? 'null')
+    } catch {}
+    if (cached && Date.now() - cached.at < TTL) return show(cached.user)
+    fetch('/dashboard/api/auth/get-session', { credentials: 'same-origin', headers: { accept: 'application/json' } })
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null)
+      .then((session) => {
+        const user = session?.user?.email ? { email: session.user.email } : null
+        try {
+          sessionStorage.setItem(KEY, JSON.stringify({ user, at: Date.now() }))
+        } catch {}
+        show(user)
+      })
+  })()
 })()

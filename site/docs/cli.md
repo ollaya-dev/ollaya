@@ -50,7 +50,7 @@ ollaya run laya --preset triage "Your app crashed during checkout and I was char
 
 | Flag | Effect |
 |---|---|
-| `--preset NAME` | Use a preset: built-in (`triage`, `email`, `guard`, `moderation`, `router`, `agent`, `decima-guard` or `decima-guard-web`) or one you saved with [`ollaya preset create`](#ollaya-preset) |
+| `--preset NAME` | Use a preset: built-in (`triage`, `email`, `guard`, `moderation`, `router`, `agent`, `decima-guard`, `decima-guard-web`, `decima-guard-rag` or `decima-guard-output`) or one you saved with [`ollaya preset create`](#ollaya-preset) |
 | `--questions FILE\|@FILE\|JSON` | Use these questions (question id → question), overriding the model's own: a file path, `@file` (`@-` for stdin), or inline JSON starting with `{` |
 | `--ask TEXT` | Ask a question; repeat for more. Alone it is a yes/no question; the `--choice` or `--level` flags after it make it a choice or a score. The questions are `q1`, `q2`, … in order |
 | `--choice LABEL[=DESC]` | An option of the `--ask` before it, with an optional description |
@@ -121,6 +121,7 @@ It is configured with environment variables:
 | `OLLAYA_THREADS` | unset | CPU threads for each loaded model. Unset: ONNX Runtime's default, and for GGUF models half the CPUs on x86-64, all of them on arm64 |
 | `OLLAYA_API_KEY` | unset | Require `Authorization: Bearer <key>`; the CLI sends it too |
 | `OLLAYA_ORIGINS` | unset | Extra browser origins to allow, comma-separated |
+| `OLLAYA_READ_ONLY` | unset | `1`: clients cannot pull, create, copy or delete models, or change presets (`403 READ_ONLY`) |
 | `OLLAYA_REGISTRY` | `{{SITE_HOST}}` | Default registry host in model names |
 | `OLLAYA_LOG` | `info` | Log levels; `debug` logs every request with its status and duration |
 | `OLLAYA_LOG_DIR` | unset | Log to `<dir>/server.log` instead of stderr (created if missing; appended, never rotated) |

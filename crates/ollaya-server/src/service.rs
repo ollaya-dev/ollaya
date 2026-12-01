@@ -51,9 +51,13 @@ pub struct DecideInput {
     pub questions: Option<Value>,
     /// Images for vision models, base64 as the caller sent them.
     pub images: Vec<String>,
+    /// Audio clips for models with an audio encoder, base64 as the caller sent them.
+    pub audio: Vec<String>,
     pub keep_alive: Option<KeepAlive>,
     /// Set when the caller has gone away: once the model is loaded, the decision is skipped.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// The caller stops waiting then: once it has passed, the decision is skipped.
+    pub deadline: Option<Instant>,
 }
 
 /// Which model answered and why, when the requested model is a router.
@@ -171,6 +175,18 @@ impl Ollaya {
         let questions =
             parse_questions(&questions_json).map_err(|e| Error::InvalidRequest(e.to_string()))?;
         check_limits(&questions)?;
+        // Before loading: a model that cannot read the media would load only to refuse them.
+        for (sent, reads, what) in [
+            (!input.images.is_empty(), model.inputs.images, "images"),
+            (!input.audio.is_empty(), model.inputs.audio, "audio"),
+        ] {
+            if sent && !reads {
+                return Err(Error::InvalidRequest(format!(
+                    "{} does not read {what}",
+                    model.name
+                )));
+            }
+        }
 
         let label = model.name.to_string();
         let _in_flight = self.metrics.in_flight(&label);
@@ -182,17 +198,30 @@ impl Ollaya {
         {
             return Err(Error::Cancelled);
         }
+        let remaining = input
+            .deadline
+            .map(|d| d.saturating_duration_since(Instant::now()));
+        if remaining == Some(Duration::ZERO) {
+            return Err(Error::DeadlineExceeded);
+        }
         let eval_started = Instant::now();
         let forwarded = self.metrics.forwarded(&label);
         let raw = lease
-            .decide(&input.state, &questions_json, &input.images)
+            .decide(
+                &input.state,
+                &questions_json,
+                &input.images,
+                &input.audio,
+                remaining,
+            )
             .await?;
         drop((forwarded, lease));
         let state_tokens = raw["state_tokens"].as_u64().unwrap_or(0) as usize;
         if state_tokens > ollaya_api::MAX_STATE_TOKENS {
             return Err(Error::InputTooLong(state_tokens));
         }
-        let answers = answers_from(&model, &questions, &raw, state_tokens)?;
+        let media = ollaya_decision::media_key(input.images.len(), input.audio.len());
+        let answers = answers_from(&model, media, &questions, &raw, state_tokens)?;
         let eval_duration = eval_started.elapsed();
         self.metrics.timings(&label, load_duration, eval_duration);
         Ok(DecideOutput {
@@ -217,6 +246,20 @@ impl Ollaya {
         model: &str,
         keep_alive: Option<KeepAlive>,
     ) -> Result<Duration, Error> {
+        self.load(model, keep_alive, false).await
+    }
+
+    /// Load a model for `OLLAYA_PRELOAD`: it stays loaded whatever later requests leave unsaid.
+    pub async fn pin(&self, model: &str) -> Result<Duration, Error> {
+        self.load(model, Some(KeepAlive::Forever), true).await
+    }
+
+    async fn load(
+        &self,
+        model: &str,
+        keep_alive: Option<KeepAlive>,
+        pin: bool,
+    ) -> Result<Duration, Error> {
         let name = ModelName::parse(model)?;
         let targets: Vec<Box<Loadable>> = match resolve(&self.store, &name)? {
             Resolved::Model(m) => vec![m],
@@ -236,6 +279,9 @@ impl Ollaya {
                 self.scheduler.unload(&m.digest).await;
             } else {
                 let (lease, took) = self.scheduler.acquire(&m, keep_alive).await?;
+                if pin {
+                    lease.pin();
+                }
                 drop(lease);
                 loading += took;
             }
@@ -494,10 +540,12 @@ fn check_limits(questions: &Questions) -> Result<(), Error> {
     Ok(())
 }
 
-/// Calibrated answers from the runner's raw logits. `state_tokens` is the runner's count, which
-/// an input-conditioned calibration reads.
+/// Calibrated answers from the runner's raw logits, with the temperatures for the request's
+/// `media` ([`ollaya_decision::media_key`]). `state_tokens` is the runner's count, which an
+/// input-conditioned calibration reads.
 fn answers_from(
     model: &Loadable,
+    media: &str,
     questions: &Questions,
     raw: &Value,
     state_tokens: usize,
@@ -512,6 +560,7 @@ fn answers_from(
             questions.len()
         )));
     }
+    let calibration = model.calibration.for_media(media);
     questions
         .values()
         .zip(rows)
@@ -528,7 +577,7 @@ fn answers_from(
             let act: Option<Vec<f32>> = serde_json::from_value(row["act_logits"].clone()).ok();
             Ok(Answer::new(
                 q,
-                &model.calibration,
+                calibration,
                 &logits,
                 act.as_deref(),
                 state_tokens,
