@@ -606,7 +606,9 @@ separate Cargo workspace, so the engine's builds and CI never pull in the webvie
   (`client_id` `ollaya-desktop`): the app shows the code and opens the browser on it. The device
   session (7 days, sliding) and the inference key it makes for the account's first organization
   live in the system keychain (`keyring`: the macOS Keychain, Windows' Credential Manager, the
-  Secret Service on Linux), never in a file; the 5-minute JWT only in memory. Every request goes
+  Secret Service on Linux), never in a file; the 5-minute JWT only in memory. Signing out revokes
+  that key (`POST /v1/orgs/{org}/keys/{id}/revoke` with the JWT), then ends the session
+  (`POST /sign-out`), then deletes both items, even when a request fails. Every request goes
   from Rust, never from the page: `api.ollaya.dev` refuses any request with an `Origin` header,
   and the page gets only signed in or not, the email, the code, the mode, the catalog's model names
   and answers or errors. `npm run preview` with `#cloud` starts signed in, `#credits` with an

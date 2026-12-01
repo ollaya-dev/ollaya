@@ -6,7 +6,11 @@
 //!    device session (7 days, sliding), which goes to the keychain.
 //! 3. `GET /token` with the session gives a 5-minute JWT, kept in memory only.
 //! 4. With the JWT, `POST /v1/orgs/{org}/keys` on the gateway makes an inference key for the
-//!    account's first organization, which goes to the keychain too. Decisions use that key.
+//!    account's first organization, which goes to the keychain too, with the organization and the
+//!    key's id. Decisions use that key.
+//! 5. Signing out revokes the key with the JWT (`POST /v1/orgs/{org}/keys/{id}/revoke`), then ends
+//!    the session (`POST /sign-out`), then deletes both keychain items, whether or not either
+//!    request succeeded.
 //!
 //! Every request goes from here, never from the page: api.ollaya.dev refuses any request with an
 //! `Origin` header, which the webview adds, and no secret may reach the page. A [`Secret`] has no
@@ -504,7 +508,7 @@ fn hostname() -> String {
     }
 }
 
-/// An organization id the app puts in a URL path.
+/// An organization or key id the app puts in a URL path.
 fn valid_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id
@@ -554,11 +558,40 @@ struct Settings {
     email: Option<String>,
 }
 
+/// The inference key, with what its revoke needs (`POST /v1/orgs/{org}/keys/{id}/revoke`): the
+/// organization it belongs to and its id. The keychain keeps the three as one item.
+#[derive(Debug, Clone)]
+struct Key {
+    secret: Secret,
+    org: String,
+    id: String,
+}
+
+impl Key {
+    /// The keychain item: `{"key": …, "org": …, "id": …}`.
+    fn item(&self) -> Secret {
+        Secret(json!({ "key": self.secret.expose(), "org": self.org, "id": self.id }).to_string())
+    }
+
+    /// The key in a keychain item that [`Key::item`] wrote. Any other item is no use: a new key
+    /// replaces it, and signing out deletes it.
+    fn read(item: &Secret) -> Option<Key> {
+        let v: Value = serde_json::from_str(item.expose()).ok()?;
+        let text = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let (secret, org, id) = (text("key")?, text("org")?, text("id")?);
+        (valid_id(&org) && valid_id(&id)).then_some(Key {
+            secret: Secret(secret),
+            org,
+            id,
+        })
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     loaded: bool,
     session: Option<Secret>,
-    key: Option<Secret>,
+    key: Option<Key>,
     jwt: Option<(Secret, Instant)>,
     org: Option<String>,
     settings: Settings,
@@ -577,6 +610,9 @@ pub struct SignIn {
 /// The app's Ollaya Cloud state. Locks are held for moments, never across a request.
 pub struct Cloud {
     vault: Box<dyn Vault>,
+    /// The sign-in service and the gateway: [`AUTH`] and [`API`], a local server in tests.
+    auth: String,
+    api: String,
     settings_path: Mutex<Option<PathBuf>>,
     inner: Mutex<Inner>,
     /// Bumped by each sign-in and each cancel: a poll whose attempt is stale stops.
@@ -587,6 +623,8 @@ impl Cloud {
     pub fn new(vault: Box<dyn Vault>) -> Self {
         Cloud {
             vault,
+            auth: AUTH.into(),
+            api: API.into(),
             settings_path: Mutex::new(None),
             inner: Mutex::new(Inner::default()),
             attempt: AtomicU64::new(0),
@@ -666,7 +704,7 @@ impl Cloud {
     pub async fn start_sign_in(&self) -> Result<SignIn, CloudError> {
         let a = send(
             http()
-                .post(format!("{AUTH}/device/code"))
+                .post(format!("{}/device/code", self.auth))
                 .json(&json!({ "client_id": CLIENT_ID })),
             None,
         )
@@ -750,7 +788,9 @@ impl Cloud {
                 return Err(CloudError::Cancelled);
             }
             let answer = match send(
-                http().post(format!("{AUTH}/device/token")).json(&body),
+                http()
+                    .post(format!("{}/device/token", self.auth))
+                    .json(&body),
                 None,
             )
             .await
@@ -783,10 +823,13 @@ impl Cloud {
 
     /// The account's email, when the sign-in service says it.
     async fn email(&self, session: &Secret) -> Option<String> {
-        let a = send(http().get(format!("{AUTH}/get-session")), Some(session))
-            .await
-            .ok()
-            .filter(Answer::ok)?;
+        let a = send(
+            http().get(format!("{}/get-session", self.auth)),
+            Some(session),
+        )
+        .await
+        .ok()
+        .filter(Answer::ok)?;
         a.json()["user"]["email"]
             .as_str()
             .filter(|e| e.contains('@') && e.len() <= 254)
@@ -809,19 +852,52 @@ impl Cloud {
         key
     }
 
-    /// Step 6: end the device session, then delete both keychain items.
+    /// Step 6: revoke the inference key, end the device session, then delete both keychain items.
+    /// The revoke goes first, while the session can still get a JWT for it. Neither request has to
+    /// succeed: a failed revoke is logged, and the key and the session are forgotten here all the
+    /// same.
     pub async fn sign_out(&self) -> Result<(), CloudError> {
         self.cancel_sign_in();
         let session = self.inner().session.clone();
         if let Some(session) = session {
+            if let Err(e) = self.revoke_key().await {
+                // Redacted, as every CloudError's message is.
+                eprintln!(
+                    "ollaya-desktop: signing out without revoking the inference key ({}): {e}",
+                    e.code()
+                );
+            }
             // Best effort: the session is forgotten here even when the server cannot be told.
             let _ = send(
-                http().post(format!("{AUTH}/sign-out")).json(&json!({})),
+                http()
+                    .post(format!("{}/sign-out", self.auth))
+                    .json(&json!({})),
                 Some(&session),
             )
             .await;
         }
         self.forget()
+    }
+
+    /// `POST /v1/orgs/{org}/keys/{id}/revoke` on the gateway for the inference key, with a JWT, as
+    /// when it was made. Nothing to do without a key.
+    async fn revoke_key(&self) -> Result<(), CloudError> {
+        let Some(key) = self.kept_key()? else {
+            return Ok(());
+        };
+        let url = format!("{}/v1/orgs/{}/keys/{}/revoke", self.api, key.org, key.id);
+        let mut jwt = self.jwt().await?;
+        let mut a = send(http().post(&url), Some(&jwt)).await?;
+        if a.status == 401 {
+            // The JWT may have expired on the way: one more try with a new one.
+            self.inner().jwt = None;
+            jwt = self.jwt().await?;
+            a = send(http().post(&url), Some(&jwt)).await?;
+        }
+        if !a.ok() {
+            return Err(api_error(a.status, &a.body, &[&jwt, &key.secret]));
+        }
+        Ok(())
     }
 
     fn session(&self) -> Result<Secret, CloudError> {
@@ -836,7 +912,7 @@ impl Cloud {
             return Ok(jwt.clone());
         }
         let session = self.session()?;
-        let a = send(http().get(format!("{AUTH}/token")), Some(&session)).await?;
+        let a = send(http().get(format!("{}/token", self.auth)), Some(&session)).await?;
         if a.status == 401 {
             self.forget()?;
             return Err(CloudError::SignedOut);
@@ -864,7 +940,7 @@ impl Cloud {
         }
         let session = self.session()?;
         let a = send(
-            http().get(format!("{AUTH}/organization/list")),
+            http().get(format!("{}/organization/list", self.auth)),
             Some(&session),
         )
         .await?;
@@ -889,12 +965,13 @@ impl Cloud {
         Ok(org.to_owned())
     }
 
-    /// Step 5: a new inference key for the organization, kept in the keychain.
+    /// Step 5: a new inference key for the organization, kept in the keychain with the organization
+    /// and the key's id, for its revoke.
     async fn new_key(&self) -> Result<Secret, CloudError> {
         let org = self.org().await?;
         let body =
             json!({ "name": format!("Ollaya desktop ({})", hostname()), "scope": "inference" });
-        let url = format!("{API}/v1/orgs/{org}/keys");
+        let url = format!("{}/v1/orgs/{org}/keys", self.api);
         let mut jwt = self.jwt().await?;
         let mut a = send(http().post(&url).json(&body), Some(&jwt)).await?;
         if a.status == 401 {
@@ -906,29 +983,39 @@ impl Cloud {
         if !a.ok() {
             return Err(api_error(a.status, &a.body, &[&jwt]));
         }
-        let key = a.json()["key"]
-            .as_str()
-            .filter(|k| !k.is_empty())
-            .map(Secret::new)
-            .ok_or_else(|| CloudError::Api {
+        let v = a.json();
+        let text = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let (Some(secret), Some(id)) = (text("key"), text("id").filter(|id| valid_id(id))) else {
+            return Err(CloudError::Api {
                 status: a.status,
                 code: None,
-                message: "the gateway gave no key".into(),
-            })?;
-        self.vault.set(KEY_ITEM, &key)?;
+                message: "the gateway gave no key or no key id".into(),
+            });
+        };
+        let key = Key {
+            secret: Secret(secret),
+            org,
+            id,
+        };
+        self.vault.set(KEY_ITEM, &key.item())?;
         self.inner().key = Some(key.clone());
-        Ok(key)
+        Ok(key.secret)
+    }
+
+    /// The inference key in memory, else in the keychain.
+    fn kept_key(&self) -> Result<Option<Key>, CloudError> {
+        if let Some(key) = self.inner().key.clone() {
+            return Ok(Some(key));
+        }
+        Ok(self.vault.get(KEY_ITEM)?.as_ref().and_then(Key::read))
     }
 
     /// The inference key: from memory, else the keychain, else a new one.
     async fn key(&self) -> Result<Secret, CloudError> {
         self.session()?;
-        if let Some(key) = self.inner().key.clone() {
-            return Ok(key);
-        }
-        if let Some(key) = self.vault.get(KEY_ITEM)? {
+        if let Some(key) = self.kept_key()? {
             self.inner().key = Some(key.clone());
-            return Ok(key);
+            return Ok(key.secret);
         }
         self.new_key().await
     }
@@ -936,7 +1023,7 @@ impl Cloud {
     /// `POST /api/decide` on the gateway with `body`, as the local server takes it. A 401 means the
     /// key was revoked or has expired: a new key, once.
     pub async fn decide(&self, body: &Value) -> Result<Value, CloudError> {
-        let url = format!("{API}/api/decide");
+        let url = format!("{}/api/decide", self.api);
         let mut key = self.key().await?;
         let mut a = send(http().post(&url).json(body), Some(&key)).await?;
         if a.status == 401 {
@@ -1070,10 +1157,63 @@ pub async fn cloud_decide(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::Arc;
 
     const SESSION: &str = "Xk2pQ9vLm3Rt7Wz1Yb5Nc8Df0Gh4Jk6";
     const KEY: &str = "oly_live_8f3a9c2e1d7b6a5f4e3d2c1b0a9f8e7d";
     const JWT: &str = "eyJhbGciOiJFZERTQSJ9.eyJpZCI6InUxIn0.c2lnbmF0dXJlLWJ5dGVz";
+    /// A key id as the gateway gives it: a UUID.
+    const KEY_ID: &str = "0193b1d2-7c4e-7a10-8f3e-2b9c4d5e6f70";
+
+    /// An HTTP server on 127.0.0.1 in place of the sign-in service and the gateway: `answer` gives
+    /// the status and the body for `"METHOD /path"`, and the list gets
+    /// `"METHOD /path <Authorization>"` for each request, in order.
+    fn stub(
+        answer: impl Fn(&str) -> (u16, String) + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut first, mut auth, mut length) = (String::new(), String::new(), 0);
+                reader.read_line(&mut first).unwrap();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let Some((name, value)) = line.trim_end().split_once(':') else {
+                        break;
+                    };
+                    match name.to_ascii_lowercase().as_str() {
+                        "authorization" => auth = value.trim().to_owned(),
+                        "content-length" => length = value.trim().parse().unwrap(),
+                        _ => {}
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                let request = first.split(' ').take(2).collect::<Vec<_>>().join(" ");
+                let (status, body) = answer(&request);
+                log.lock().unwrap().push(format!("{request} {auth}"));
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Stub\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        (url, seen)
+    }
+
+    /// An address where nothing listens.
+    fn unreachable() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    }
 
     #[derive(Default)]
     struct Memory(Mutex<HashMap<String, Secret>>);
@@ -1352,6 +1492,111 @@ mod tests {
         let saved = std::fs::read_to_string(dir.join("cloud.json")).unwrap();
         assert!(!saved.contains(SESSION) && !saved.contains(KEY));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_key_is_kept_with_its_organization_and_id() {
+        let (url, seen) = stub(|request| match request {
+            "GET /organization/list" => (200, r#"[{"id":"org_1","name":"Ann"}]"#.into()),
+            "POST /v1/orgs/org_1/keys" => (
+                201,
+                format!(r#"{{"id":"{KEY_ID}","name":"Ollaya desktop","key":"{KEY}"}}"#),
+            ),
+            _ => (404, "{}".into()),
+        });
+        let mut cloud = Cloud::new(Box::<Memory>::default());
+        (cloud.auth, cloud.api) = (url.clone(), url);
+        cloud
+            .vault
+            .set(SESSION_ITEM, &Secret::new(SESSION))
+            .unwrap();
+        cloud.inner().jwt = Some((Secret::new(JWT), Instant::now()));
+        let key = tauri::async_runtime::block_on(cloud.new_key()).unwrap();
+        assert_eq!(key.expose(), KEY);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                format!("GET /organization/list Bearer {SESSION}"),
+                format!("POST /v1/orgs/org_1/keys Bearer {JWT}"),
+            ]
+        );
+        let item = cloud.vault.get(KEY_ITEM).unwrap().unwrap();
+        let kept = Key::read(&item).unwrap();
+        assert_eq!(
+            (kept.secret.expose(), kept.org.as_str(), kept.id.as_str()),
+            (KEY, "org_1", KEY_ID)
+        );
+        // Only a whole, URL-safe item is a key.
+        assert!(Key::read(&Secret::new(KEY)).is_none());
+        let item =
+            |org: &str, id: &str| Secret(json!({ "key": KEY, "org": org, "id": id }).to_string());
+        assert!(Key::read(&item("org_1", "")).is_none());
+        assert!(Key::read(&item("../org_2", KEY_ID)).is_none());
+        assert!(Key::read(&item("org_1", "x/../revoke")).is_none());
+    }
+
+    #[test]
+    fn signing_out_revokes_the_key_first_and_forgets_it_whatever_the_answer() {
+        let revoke = format!("POST /v1/orgs/org_1/keys/{KEY_ID}/revoke Bearer {JWT}");
+        let token = format!("GET /token Bearer {SESSION}");
+        let sign_out = format!("POST /sign-out Bearer {SESSION}");
+        // The revoke's status (0: the gateway cannot be reached), and the requests that follow.
+        let cases = [
+            (200, vec![revoke.as_str(), sign_out.as_str()]),
+            (404, vec![revoke.as_str(), sign_out.as_str()]),
+            (500, vec![revoke.as_str(), sign_out.as_str()]),
+            // A 401 gets a new JWT and tries once more.
+            (
+                401,
+                vec![
+                    revoke.as_str(),
+                    token.as_str(),
+                    revoke.as_str(),
+                    sign_out.as_str(),
+                ],
+            ),
+            (0, vec![sign_out.as_str()]),
+        ];
+        for (status, want) in cases {
+            let (url, seen) = stub(move |request| match request {
+                "GET /token" => (200, format!(r#"{{"token":"{JWT}"}}"#)),
+                "POST /sign-out" => (200, r#"{"success":true}"#.into()),
+                _ => (
+                    status,
+                    format!(r#"{{"id":"{KEY_ID}","error":"key {KEY}","code":"NOT_FOUND"}}"#),
+                ),
+            });
+            let mut cloud = Cloud::new(Box::<Memory>::default());
+            cloud.api = if status == 0 {
+                unreachable()
+            } else {
+                url.clone()
+            };
+            cloud.auth = url;
+            // As after a restart: the session and the key in the keychain only.
+            let key = Key {
+                secret: Secret::new(KEY),
+                org: "org_1".into(),
+                id: KEY_ID.into(),
+            };
+            cloud
+                .vault
+                .set(SESSION_ITEM, &Secret::new(SESSION))
+                .unwrap();
+            cloud.vault.set(KEY_ITEM, &key.item()).unwrap();
+            cloud.inner().jwt = Some((Secret::new(JWT), Instant::now()));
+            cloud.inner().org = Some("org_1".into());
+
+            tauri::async_runtime::block_on(cloud.sign_out()).unwrap();
+            assert_eq!(*seen.lock().unwrap(), want, "revoke answered {status}");
+            assert_eq!(cloud.vault.get(KEY_ITEM).unwrap(), None);
+            assert_eq!(cloud.vault.get(SESSION_ITEM).unwrap(), None);
+            let inner = cloud.inner();
+            assert!(inner.session.is_none() && inner.key.is_none() && inner.jwt.is_none());
+            assert!(inner.org.is_none());
+            drop(inner);
+            assert!(!cloud.status().signed_in);
+        }
     }
 
     #[test]
