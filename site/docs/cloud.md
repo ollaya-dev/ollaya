@@ -44,7 +44,7 @@ Keep keys on your server. Ollaya Cloud refuses a request that has an `Origin` he
 
 ## Send a decision
 
-The API base is `https://api.{{SITE_HOST}}`. It accepts HTTPS only. Send the key in the `Authorization` header:
+The API base is `https://api.{{SITE_HOST}}`. It accepts HTTPS only. A plain HTTP request gets `301` to the HTTPS address, but the key already went over the network in clear text. In that case, revoke the key and make a new one. Do not rely on the redirect: `curl -L` turns a `POST` into a `GET`. Send the key in the `Authorization` header:
 
 ```shell
 export OLLAYA_API_KEY=oly_live_...   # your inference key
@@ -127,7 +127,7 @@ Send only data that you accept to have stored for that time.
 
 The desktop app signs in with a device code. The app shows a code and opens the [device page](/dashboard/device) in your browser. Approve the code there.
 
-The app makes an inference key for your first organization. Sign out in the app to revoke that key.
+The app makes an inference key for your first organization. From the next desktop release, a sign-out in the app also revokes that key. Until then, revoke it on the Keys page of the dashboard.
 
 ## Errors
 
@@ -151,7 +151,6 @@ Use the code in your program, not the message. The message can change. A request
 | `FORBIDDEN` | 403 | Your role in the organization does not allow this. | Ask an Owner or Admin. |
 | `MODEL_NOT_ALLOWED` | 403 | The key or the organization may not call this model. | Use a model that `GET /v1/models` lists for the key. |
 | `BROWSER_NOT_ALLOWED` | 403 | The request has an `Origin` header. | Call the API from a server. |
-| `HTTPS_REQUIRED` | 403 | The request used plain HTTP. | Use `https://`. Revoke the key you sent and make a new one. |
 | `MODEL_NOT_FOUND` | 404 | The model is not in the catalog. | Check the name in `GET /v1/catalog`. |
 | `NOT_FOUND` | 404 | The path does not exist. | Check the path. |
 | `METHOD_NOT_ALLOWED` | 405 | The path exists, but not for this method. The `Allow` header lists the methods. | Use a listed method. |
