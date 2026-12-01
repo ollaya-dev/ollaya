@@ -28,10 +28,10 @@ function WaitlistForm({ kind }: { kind: Kind }) {
   return (
     <form class="max-w-xl space-y-5" data-waitlist={kind} data-endpoint={CLOUD.waitlistApi} novalidate>
       <Field id="waitlist-email" name="email" text="Email" type="email" required autocomplete="email" />
-      <Field id="waitlist-name" name="name" text="Name" autocomplete="name" />
-      <Field id="waitlist-company" name="company" text="Company" autocomplete="organization" />
       {kind === 'inference' ? (
         <>
+          <Field id="waitlist-name" name="name" text="Name" autocomplete="name" />
+          <Field id="waitlist-company" name="company" text="Company" autocomplete="organization" />
           <div>
             <label for="waitlist-use-case" class={label}>
               What do you want to run?
