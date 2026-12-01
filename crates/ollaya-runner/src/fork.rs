@@ -22,6 +22,27 @@ use crate::onnx::Device;
 /// A graph input by name, as `session.run` takes it.
 pub type Input = (Cow<'static, str>, SessionInputValue<'static>);
 
+/// The chunk of the gated delta rule: a fork graph takes prefixes and branches in multiples of it
+/// (`contract.seq_multiple`).
+pub const CHUNK: usize = 64;
+
+/// Refuse a fork graph whose `decision.json` does not say so: `contract.form` must be `"fork"` and
+/// `contract.seq_multiple` the chunk (ADR 0010), or the split would cut chunks the graph does not
+/// run as the row form does.
+pub fn check_contract(form: Option<&str>, seq_multiple: usize) -> Result<(), String> {
+    if form != Some("fork") {
+        return Err(format!(
+            "the graph takes the fork inputs but contract.form is {form:?}, not \"fork\""
+        ));
+    }
+    if seq_multiple != CHUNK {
+        return Err(format!(
+            "a fork graph needs contract.seq_multiple {CHUNK}, not {seq_multiple}"
+        ));
+    }
+    Ok(())
+}
+
 /// Whether the session's graph is in the fork form (it takes `prefix_ids`).
 pub fn is_fork(session: &Mutex<Session>) -> bool {
     session
@@ -353,6 +374,26 @@ mod tests {
         assert_eq!(runs.len(), 3);
         assert!(runs.iter().all(|r| r.tokens() == r.rows.len() * 128));
         assert!(runs.iter().all(|r| r.tokens() <= 256));
+    }
+
+    #[test]
+    fn a_fork_graph_needs_form_fork_and_the_chunk() {
+        assert_eq!(check_contract(Some("fork"), 64), Ok(()));
+        assert!(
+            check_contract(None, 64)
+                .unwrap_err()
+                .contains("not \"fork\"")
+        );
+        assert!(
+            check_contract(Some("rows"), 64)
+                .unwrap_err()
+                .contains("\"rows\"")
+        );
+        assert!(
+            check_contract(Some("fork"), 32)
+                .unwrap_err()
+                .contains("seq_multiple 64, not 32")
+        );
     }
 
     #[test]

@@ -46,7 +46,8 @@ Ollaya takes the idea and none of the code.
    `qwen35.fork_rows` is the same split in Python, for the exports and `ort_rows.run_rows`.
 4. **Both forms run.** A family's runner takes the fork path when its graph has a `prefix_ids` input and the row path
    otherwise, so installed models keep working and each family moves when its fork graph passes its gate.
-   `decision.json` names the form (`contract.form`).
+   `decision.json` names the form (`contract.form`). The runner refuses to load a graph with a `prefix_ids` input
+   unless `contract.form` is `"fork"` and `contract.seq_multiple` is 64.
 
 ## Results
 

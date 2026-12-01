@@ -39,6 +39,9 @@ const OUTPUT: &str = "label_logits";
 struct Contract {
     /// Rows are padded to a multiple of this (one `Scan` step of the DeltaNet layers).
     seq_multiple: usize,
+    /// `"fork"` for a graph that takes `prefix_ids` (ADR 0010); absent for the row form.
+    #[serde(default)]
+    form: Option<String>,
 }
 
 /// The fields of the `decision` layer this engine reads.
@@ -181,6 +184,10 @@ impl DeciderModel {
                     "graph inputs {inputs:?} do not match the decider contract ({INPUTS:?} or \
                      {FORK_INPUTS:?} -> {OUTPUT:?})"
                 )));
+            }
+            if is(&FORK_INPUTS) {
+                let c = &config.contract;
+                crate::fork::check_contract(c.form.as_deref(), c.seq_multiple).map_err(bad)?;
             }
         }
 
