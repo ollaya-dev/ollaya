@@ -158,7 +158,7 @@ Every row of a request starts with the same state, so a graph in the fork form (
 - **The split.** Rows that share 64 tokens or more fork at their longest common prefix, rounded down to 64 and
   short of every row's end (one job). Otherwise each row is its own job, cut one chunk before the end of the longest
   row: a shorter row sits whole in its prefix, padded, and the run costs what the row form costs. A run carries the
-  prefix once and as many branches as the token budget leaves room for.
+  prefix once and as many branches as the token budget holds, each counted as its prefix plus its own tokens.
 - **Old graphs.** The runner reads both forms: a graph with `input_ids` runs as rows.
 
 ## Measured parity

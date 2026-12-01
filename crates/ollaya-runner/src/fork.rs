@@ -106,9 +106,10 @@ pub struct Run {
 }
 
 impl Run {
-    /// Tokens the run computes (padding included).
+    /// Tokens the run holds, padding included: the graph copies a prefix's state and keys for every
+    /// branch, so each branch counts its prefix and its own tokens (B × (P + S), not P + B × S).
     pub fn tokens(&self) -> usize {
-        self.prefix_ids.len() + self.branch_ids.len()
+        self.branch_ids.nrows() * (self.prefix_ids.ncols() + self.branch_ids.ncols())
     }
 }
 
@@ -167,10 +168,10 @@ pub fn split(rows: &[&[u32]], multiple: usize, pad: u32) -> Run {
     }
 }
 
-/// The runs that answer `rows` within `budget` padded tokens each (a single row over it runs alone)
-/// and at most `max_rows` branches. When the rows share a prefix, each run carries it once and as
-/// many branches as fit beside it (at least half the budget's worth); otherwise rows are grouped by
-/// length as the row form groups them, and each group is split on its own.
+/// The runs that answer `rows` within `budget` padded tokens each, counted as [`Run::tokens`] (a
+/// single row over it runs alone), and at most `max_rows` branches. Rows are grouped by length as
+/// the row form groups them. When the rows share a prefix, each run carries it once; otherwise each
+/// group is split on its own.
 pub fn runs(
     rows: &[&[u32]],
     multiple: usize,
@@ -185,22 +186,13 @@ pub fn runs(
     order.sort_by_key(|&i| rows[i].len());
     let shortest = rows[order[0]].len();
     let p = shared(rows).min(shortest.saturating_sub(1)) / multiple * multiple;
-    // With a shared prefix, a run is the prefix once plus its branches. A prefix near or over the
-    // budget still leaves the branches half of it: a run then peaks at about one long row, as a
-    // row over the budget does in the row form, instead of every branch recomputing the prefix.
-    let (lens, room): (Vec<usize>, usize) = if p > 0 {
-        let lens = order
-            .iter()
-            .map(|&i| up(rows[i].len() - p, multiple))
-            .collect();
-        (lens, budget.saturating_sub(p).max(budget / 2))
-    } else {
-        (
-            order.iter().map(|&i| up(rows[i].len(), multiple)).collect(),
-            budget,
-        )
-    };
-    crate::engine::batches(&lens, room, max_rows)
+    // A branch holds its prefix and its own tokens, one chunk each at least, so a row costs P + S
+    // whatever the split: its padded length, and two chunks for a row of one.
+    let lens: Vec<usize> = order
+        .iter()
+        .map(|&i| up(rows[i].len(), multiple).max(2 * multiple))
+        .collect();
+    crate::engine::batches(&lens, budget, max_rows)
         .into_iter()
         .map(|range: Range<usize>| {
             let picked: Vec<usize> = order[range].to_vec();
@@ -271,6 +263,8 @@ mod tests {
         assert_eq!(run.prefix_ids.dim(), (1, 128));
         assert_eq!(run.branch_ids.dim(), (3, 128)); // 22 + 90 tokens, up to 128
         assert_eq!(run.branch_job.to_vec(), vec![0, 0, 0]);
+        // each branch holds its prefix's state and keys: 3 × (128 + 128), not 128 + 3 × 128
+        assert_eq!(run.tokens(), 3 * 256);
         for (b, r) in rows.iter().enumerate() {
             assert_eq!(rebuilt(&run, b, r.len()), *r);
         }
@@ -318,14 +312,16 @@ mod tests {
     fn runs_carry_the_prefix_once_and_split_branches_by_budget() {
         let rows: Vec<Vec<u32>> = (0..6).map(|t| row(300, 100, t)).collect();
         let refs: Vec<&[u32]> = rows.iter().map(|r| r.as_slice()).collect();
-        // prefix 256; each branch 144 tokens -> 192 padded; budget 1000 leaves 744: three per run
+        // prefix 256; each branch 144 tokens -> 192 padded; a branch holds 256 + 192 = 448, so a
+        // budget of 1000 leaves room for two per run
         let runs = runs(&refs, 64, PAD, 1000, usize::MAX);
-        assert_eq!(runs.len(), 2);
+        assert_eq!(runs.len(), 3);
         let mut seen: Vec<usize> = runs.iter().flat_map(|r| r.rows.clone()).collect();
         seen.sort();
         assert_eq!(seen, (0..6).collect::<Vec<_>>());
         for run in &runs {
             assert_eq!(run.prefix_ids.dim(), (1, 256));
+            assert_eq!(run.tokens(), run.rows.len() * 448);
             assert!(run.tokens() <= 1000);
             for (b, &i) in run.rows.iter().enumerate() {
                 assert_eq!(rebuilt(run, b, rows[i].len()), rows[i]);
@@ -334,15 +330,29 @@ mod tests {
     }
 
     #[test]
-    fn a_prefix_over_the_budget_still_takes_many_branches_per_run() {
+    fn a_row_over_the_budget_runs_alone_with_its_prefix() {
         // nimble: every row carries the whole request, only the requested field differs
         let rows: Vec<Vec<u32>> = (0..40).map(|t| row(3008, 20, t)).collect();
         let refs: Vec<&[u32]> = rows.iter().map(|r| r.as_slice()).collect();
         let runs = runs(&refs, 64, PAD, 2048, usize::MAX);
-        // branches of 64 padded tokens in half the budget: 16 per run
+        // 3008 + 64 tokens a branch: two would hold 6144, so each runs alone, as in the row form
+        assert_eq!(runs.len(), 40);
+        for run in &runs {
+            assert_eq!(run.prefix_ids.dim(), (1, 3008));
+            assert_eq!(run.rows.len(), 1);
+            assert_eq!(run.tokens(), 3072);
+        }
+    }
+
+    #[test]
+    fn short_rows_cost_a_prefix_chunk_and_a_branch_chunk() {
+        let rows: Vec<Vec<u32>> = (0..5).map(|t| row(5, 15, t)).collect();
+        let refs: Vec<&[u32]> = rows.iter().map(|r| r.as_slice()).collect();
+        // 20 tokens run as a 64 prefix and a 64 branch: 128 a row, two rows in 256
+        let runs = runs(&refs, 64, PAD, 256, usize::MAX);
         assert_eq!(runs.len(), 3);
-        assert!(runs.iter().all(|r| r.prefix_ids.dim() == (1, 3008)));
-        assert_eq!(runs.iter().map(|r| r.rows.len()).sum::<usize>(), 40);
+        assert!(runs.iter().all(|r| r.tokens() == r.rows.len() * 128));
+        assert!(runs.iter().all(|r| r.tokens() <= 256));
     }
 
     #[test]
@@ -354,6 +364,7 @@ mod tests {
         seen.sort();
         assert_eq!(seen, vec![0, 1, 2]);
         for run in &runs {
+            assert!(run.rows.len() == 1 || run.tokens() <= 1024);
             for (b, &i) in run.rows.iter().enumerate() {
                 assert_eq!(rebuilt(run, b, rows[i].len()), rows[i]);
             }

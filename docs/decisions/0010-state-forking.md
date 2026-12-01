@@ -39,8 +39,9 @@ Ollaya takes the idea and none of the code.
      row's end (one job);
    - otherwise each row is its own job, cut one chunk before the end of the longest row, so the run costs what the row
      form costs;
-   - a run carries the prefix once and as many branches as the token budget leaves room for, at least half of it, so
-     a prefix over the budget still runs once per run.
+   - a run carries the prefix once and as many branches as the token budget holds. The graph copies a prefix's state
+     and keys for every branch, so a branch counts its prefix and its own tokens: B × (P + S), the row form's count.
+     A row over the budget runs alone, as in the row form, and the CUDA arena shrinks after it by the same count.
 
    `qwen35.fork_rows` is the same split in Python, for the exports and `ort_rows.run_rows`.
 4. **Both forms run.** A family's runner takes the fork path when its graph has a `prefix_ids` input and the row path
