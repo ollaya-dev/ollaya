@@ -36,6 +36,11 @@ from .layout import MAX_OPTIONS, SPECIAL
 
 INPUT_NAMES = ["prefix_ids", "branch_ids", "branch_job", "decide_pos", "opt_pos"]
 OUTPUT_NAMES = ["scores"]
+# Largest score gap between the unmerged-LoRA fork graph and upstream's merged model in fp32 (eager, CPU). Measured on
+# kev-0.8b, scores up to 4: 1.3e-5 on this export's rows and 1.1e-5 on a 740-token state. The fork adds under 1e-6 of that (the
+# same unmerged model in row form); the rest is rounding, because upstream merges the adapter into the weights and the
+# graph adds it after the matmul. 1e-4 leaves 8 times that for the larger tags, which were not measured.
+TOLERANCE = 1e-4
 
 
 class KevGraph(torch.nn.Module):
@@ -51,6 +56,16 @@ class KevGraph(torch.nn.Module):
         q = self.head.q(hd)                           # [B, P]
         k = self.head.k(ho)                           # [B, K, P]
         return (k @ q.unsqueeze(-1)).squeeze(-1) * self.head.scale
+
+
+def check(got, want, fp16=False):
+    """The graph's scores against upstream's, one [k] tensor per row: the largest gap, which must stay below TOLERANCE.
+    The fp16 tags compute the trunk in half precision and have their own gate (ADR 0008), so they only print it."""
+    gap = max(float((g[:len(w)] - w).abs().max()) for g, w in zip(got, want))
+    print("eager graph vs upstream (unmerged vs merged LoRA): %.2e" % gap)
+    if not fp16:
+        assert gap < TOLERANCE, "fork graph differs from upstream by %.2e (limit %.0e)" % (gap, TOLERANCE)
+    return gap
 
 
 def fork_args(rows, pad):
@@ -99,8 +114,7 @@ def export(slug, out_dir, run_dir, base_dir, fp16=False):
         half_trunk(graph.trunk)   # after the fp32 reference: the trunk shares upstream's modules; the head stays fp32
     with torch.no_grad():
         got = graph(*fork_args(rws, tok.pad_token_id))
-    print("eager graph vs upstream (unmerged vs merged LoRA): %.2e"
-          % max(float((g[:len(w)] - w).abs().max()) for g, w in zip(got, want)))
+    check(got, want, fp16)
 
     dyn, B = fork_shapes()
     K = torch.export.Dim("options", min=1, max=MAX_OPTIONS)

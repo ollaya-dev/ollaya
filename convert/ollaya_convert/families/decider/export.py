@@ -31,6 +31,9 @@ from .layout import ISOLATED
 
 INPUT_NAMES = ["prefix_ids", "branch_ids", "branch_job", "slot_pos"]
 OUTPUT_NAMES = ["label_logits"]
+# Largest label logit gap between the fork graph and the row trunk in fp32 (eager, CPU). Measured on decider-0.8b: 0, the
+# two forms compute the same chunks (ADR 0010). A wrong prefix state or key moves the logits by far more than this bound.
+TOLERANCE = 1e-4
 
 
 class DeciderGraph(torch.nn.Module):
@@ -49,7 +52,8 @@ class DeciderGraph(torch.nn.Module):
 
 
 def check(graph, tok):
-    """The fork graph against the row trunk on two rows that share their context: the largest label logit gap."""
+    """The fork graph against the row trunk on two rows that share their context: the largest label logit gap, which
+    must stay below TOLERANCE."""
     ctx = tok.encode("Context:\n" + "The customer was charged twice and wants a refund. " * 12, add_special_tokens=False)
     rows = [ctx + tok.encode("\n\nQuestion: %s\nAnswer: (" % q, add_special_tokens=False)
             for q in ("Which team should handle this?", "Is the customer angry?")]
@@ -62,7 +66,9 @@ def check(graph, tok):
         h = graph.trunk(ids)[torch.arange(len(rows)), slot]
         want = h @ graph.trunk.m.embed_tokens.weight[graph.label_ids].transpose(0, 1)
         got = graph(*map(torch.tensor, fork_rows(rows, tok.pad_token_id)), slot)
-    return float((got - want).abs().max())
+    gap = float((got - want).abs().max())
+    assert gap < TOLERANCE, "fork graph differs from the row trunk by %.2e (limit %.0e)" % (gap, TOLERANCE)
+    return gap
 
 
 def export(slug: str, out_dir: str, root: str):
