@@ -303,7 +303,7 @@ pub fn create_request(name: &str, mf: modelfile::Modelfile) -> Result<CreateRequ
         .map(serde_json::from_value)
         .transpose()
         .context(
-            "CALIBRATION: expected {\"temperature\": [...], \"temperature_by_options\": {...}}",
+            "CALIBRATION: expected {\"temperature\": [...], \"temperature_by_options\": {...}, \"media\": {...}}",
         )?;
     Ok(CreateRequest {
         model: name.to_owned(),
@@ -373,6 +373,7 @@ pub async fn preset_create(
         name: name.to_owned(),
         questions: crate::run::resolve_questions(questions)?,
         description,
+        state: None,
     };
     client.create_preset(&req).await?;
     eprintln!("Saved preset {name}. Use it with `ollaya run MODEL --preset {name}`.");

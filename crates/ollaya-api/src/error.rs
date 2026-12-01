@@ -26,12 +26,14 @@ pub enum ErrorCode {
     StateTruncated,
     Unauthorized,
     Forbidden,
+    ReadOnly,
     ModelNotFound,
     NotFound,
     MethodNotAllowed,
     OperationInProgress,
     RequestTooLarge,
     QueueFull,
+    DeadlineExceeded,
     ModelLoadFailed,
     InferenceFailed,
     StorageError,
@@ -46,7 +48,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every code this version defines, in the order of the table in `docs/api.md` §4.2.
-    pub const ALL: [ErrorCode; 21] = [
+    pub const ALL: [ErrorCode; 23] = [
         ErrorCode::InvalidJson,
         ErrorCode::InvalidRequest,
         ErrorCode::TooManyOptions,
@@ -54,12 +56,14 @@ impl ErrorCode {
         ErrorCode::StateTruncated,
         ErrorCode::Unauthorized,
         ErrorCode::Forbidden,
+        ErrorCode::ReadOnly,
         ErrorCode::ModelNotFound,
         ErrorCode::NotFound,
         ErrorCode::MethodNotAllowed,
         ErrorCode::OperationInProgress,
         ErrorCode::RequestTooLarge,
         ErrorCode::QueueFull,
+        ErrorCode::DeadlineExceeded,
         ErrorCode::ModelLoadFailed,
         ErrorCode::InferenceFailed,
         ErrorCode::StorageError,
@@ -79,12 +83,14 @@ impl ErrorCode {
             ErrorCode::StateTruncated => "STATE_TRUNCATED",
             ErrorCode::Unauthorized => "UNAUTHORIZED",
             ErrorCode::Forbidden => "FORBIDDEN",
+            ErrorCode::ReadOnly => "READ_ONLY",
             ErrorCode::ModelNotFound => "MODEL_NOT_FOUND",
             ErrorCode::NotFound => "NOT_FOUND",
             ErrorCode::MethodNotAllowed => "METHOD_NOT_ALLOWED",
             ErrorCode::OperationInProgress => "OPERATION_IN_PROGRESS",
             ErrorCode::RequestTooLarge => "REQUEST_TOO_LARGE",
             ErrorCode::QueueFull => "QUEUE_FULL",
+            ErrorCode::DeadlineExceeded => "DEADLINE_EXCEEDED",
             ErrorCode::ModelLoadFailed => "MODEL_LOAD_FAILED",
             ErrorCode::InferenceFailed => "INFERENCE_FAILED",
             ErrorCode::StorageError => "STORAGE_ERROR",
@@ -109,7 +115,7 @@ impl ErrorCode {
         match self {
             ErrorCode::InvalidJson => 400,
             ErrorCode::Unauthorized => 401,
-            ErrorCode::Forbidden => 403,
+            ErrorCode::Forbidden | ErrorCode::ReadOnly => 403,
             ErrorCode::ModelNotFound | ErrorCode::NotFound => 404,
             ErrorCode::MethodNotAllowed => 405,
             ErrorCode::OperationInProgress => 409,
@@ -126,6 +132,7 @@ impl ErrorCode {
             ErrorCode::UnsupportedModel | ErrorCode::NotImplemented => 501,
             ErrorCode::RegistryError | ErrorCode::DigestMismatch => 502,
             ErrorCode::QueueFull => 503,
+            ErrorCode::DeadlineExceeded => 504,
         }
     }
 
@@ -630,6 +637,17 @@ impl ErrorBody {
         ErrorBody::new(ErrorCode::Forbidden, format!("{what} is not allowed"))
     }
 
+    /// `403 READ_ONLY`: `OLLAYA_READ_ONLY` refuses `path`, which changes the model store.
+    pub fn read_only(path: &str) -> Self {
+        ErrorBody::new(
+            ErrorCode::ReadOnly,
+            format!(
+                "{path} is turned off: this server is read-only (OLLAYA_READ_ONLY); \
+                 manage models on the host"
+            ),
+        )
+    }
+
     /// `404 NOT_FOUND` for an unknown path. Ollama's text endpoints get a pointer to
     /// `/api/decide`.
     pub fn path_not_found(path: &str) -> Self {
@@ -792,6 +810,12 @@ mod tests {
         assert_eq!(ErrorCode::QueueFull.status(), 503);
         assert_eq!(ErrorCode::InvalidRequest.status(), 422);
         assert_eq!(ErrorCode::InvalidJson.status(), 400);
+    }
+
+    #[test]
+    fn a_bare_504_is_not_a_deadline() {
+        assert_eq!(ErrorCode::DeadlineExceeded.status(), 504);
+        assert_eq!(ErrorCode::from_status(504), ErrorCode::Internal);
     }
 
     #[test]

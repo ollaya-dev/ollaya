@@ -200,12 +200,14 @@ The `code` set is **open**: clients MUST handle an unknown code by falling back 
 | `STATE_TRUNCATED` | 422 | `/v1/systemone` or `/v1/decisions` would drop part of `state` to fit the answering model's context | no |
 | `UNAUTHORIZED` | 401 | `OLLAYA_API_KEY` is set and the request has no matching `Authorization: Bearer` header | no |
 | `FORBIDDEN` | 403 | `Origin` or `Host` header not allowed ([§14](#14-security)) | no |
+| `READ_ONLY` | 403 | `OLLAYA_READ_ONLY` is set and the request would change the model store: pull, create, copy, delete, creating or deleting a custom preset, and `POST` on the reserved push and blob paths ([§14](#14-security)) | no |
 | `MODEL_NOT_FOUND` | 404 | Model (or a router's target) not on this machine; for `/api/pull`, not in the registry | no |
 | `NOT_FOUND` | 404 | No such endpoint | no |
 | `METHOD_NOT_ALLOWED` | 405 | Endpoint exists, method does not | no |
 | `OPERATION_IN_PROGRESS` | 409 | A pull or create is writing the same model name ([§11](#11-idempotency-and-retries)) | yes, after it finishes |
 | `REQUEST_TOO_LARGE` | 413 | Body over 8 MiB | no |
 | `QUEUE_FULL` | 503 | `OLLAYA_MAX_QUEUE` requests are already waiting; sent with `Retry-After: 1` | yes |
+| `DEADLINE_EXCEEDED` | 504 | The request's `X-Ollaya-Timeout-Ms` passed before the model could run it ([§10](#10-concurrency-queueing-timeouts-and-cancellation)); no forward pass ran | no |
 | `MODEL_LOAD_FAILED` | 500 | The runner could not load the model: corrupt files, not enough memory, or no load within `OLLAYA_LOAD_TIMEOUT` | rarely |
 | `INFERENCE_FAILED` | 500 | The runner crashed or failed during a decision | yes |
 | `STORAGE_ERROR` | 500 | Local disk failure: disk full, permissions, I/O | no |
@@ -265,6 +267,7 @@ TypeSafe SDK users therefore see the same text from Ollaya as from TypeSafe.
 | `missing` | Required field absent (`msg`: `Field required`) | – |
 | `string_type`, `bool_type`, `dict_type`, `list_type`, `float_type` | Wrong JSON type | – |
 | `state_type` | `state` is not a string, object or array | – |
+| `int_parsing` | `X-Ollaya-Timeout-Ms` is not a whole number of milliseconds (`loc`: `["header", "x-ollaya-timeout-ms"]`) | – |
 | `json_type` | `instructions` or a criterion is not a string, object, array (or `null` where allowed) | – |
 | `union_tag_not_found` | Question without a string `type` | `{"discriminator": "'type'"}` |
 | `union_tag_invalid` | Unknown question `type` | `{"discriminator": "'type'", "tag": "<given>", "expected_tags": "'choice', 'score', 'noul'"}` |
@@ -272,10 +275,10 @@ TypeSafe SDK users therefore see the same text from Ollaya as from TypeSafe.
 | `string_too_short` | Empty string where a name is required | `{"min_length": 1}` |
 | `model_name` | `model` / `source` / `destination` / `from` does not parse ([§3](#3-model-names-and-resolution)) | – |
 | `keep_alive` | `keep_alive` does not parse ([§6](#6-keep_alive)) | – |
-| `enum` | Unknown value in a closed set, e.g. `extras` | `{"expected": "'laya'"}` |
+| `enum` | Unknown value in a closed set, e.g. `extras` | `{"expected": "'laya' or 'logits'"}` |
 | `stream_unsupported` | `"stream": true` on `/api/decide` | – |
 | `parameter` | Unknown or invalid `/api/create` parameter | – |
-| `calibration` | `/api/create` calibration key that is not `<type>:<bucket>` | – |
+| `calibration` | `/api/create` calibration key that is not `<type>:<bucket>`, a `media` key that is not `text`, `image`, `audio` or `image+audio`, a nested `media`, or an invalid `temperature_range` | – |
 | `too_many_options` | Code `TOO_MANY_OPTIONS` | `{"options": n, "model": "<canonical>"}` |
 | `input_too_long` | Code `INPUT_TOO_LONG` | `{"max_tokens": 65536, "tokens": n}` |
 | `state_truncated` | Code `STATE_TRUNCATED` | `{"model": "<canonical>"}` |
@@ -359,6 +362,14 @@ never ignored. An ordinal choice takes 2–10 labels, the range the head was tra
 than `true`, `false` or `null` is a `bool_type` error, and `"ordinal": true` on a `score` or `noul`
 question is refused. The built-in preset `decima-guard-web` uses it, as Decima's own `/v1/systemone`
 does.
+
+**`requires` (from Decima's presets).** Any question may carry `"requires": [keys]`, a list of
+non-empty strings. `/api/decide` then asks it only when the state is an object that has every one of
+those keys, so one question set covers several state shapes; a string or array state keeps every
+question. When no question is left, the request is a `422 INVALID_REQUEST` `value_error` on
+`state` naming the keys it has. Anything but a list of non-empty strings is a `value_error` on
+`requires`. `/v1/*` ignores the field, as TypeSafe and Decima's own server do. The built-in presets
+`decima-guard-rag` and `decima-guard-output` use it.
 
 **Types follow TypeSafe, not laya.** laya also accepts numbers and booleans as criteria and
 instructions, rendering them with `json.dumps`. TypeSafe rejects them, and so does this API
@@ -517,14 +528,15 @@ The same endpoint loads and unloads models, as Ollama's `/api/generate` does: a 
 | `model` | string | yes | – | [§3](#3-model-names-and-resolution) |
 | `state` | string \| object \| array | no | – | As in [§5.1](#51-request-body-shared-by-the-decision-endpoints). Absent or `null`: a load or unload request. |
 | `questions` | object | with `state`, unless the model has embedded questions | the model's embedded questions | [§5.2](#52-question-schema). Not allowed without `state` (`missing` issue on `state`). |
-| `preset` | string | no | – | A preset's name ([§7.11](#711-presets)), built-in or custom, in place of `questions`: giving both is a `value_error` issue on `preset`, and it needs `state`. An unknown name is `404 NOT_FOUND`. Ollaya-only. |
-| `images` | array of string | no | `[]` | Images for a vision model (`decider:2b-vision`), as Ollama's `images`: base64, or a base64 `data:` URL. Each item must be a non-empty string (`string_type`, `string_too_short`); not allowed without `state`. The runner decodes them: Decider reads one PNG per request; Winnow with a matching projector reads up to 16 ordered PNGs. Unsupported formats, too many images, images over the model/context limits, and models that read no images return `422 INVALID_REQUEST` with the reason. |
+| `preset` | string | no | – | A preset's name ([§7.11](#711-presets)), built-in or custom, in place of `questions`: giving both is a `value_error` issue on `preset`, and it needs `state`. A string state goes into the preset's state template, if it has one. An unknown name is `404 NOT_FOUND`. Ollaya-only. |
+| `images` | array of string | no | `[]` | Images for a vision model (`decider:2b-vision`), as Ollama's `images`: base64, or a base64 `data:` URL. Each item must be a non-empty string (`string_type`, `string_too_short`); not allowed without `state`. The runner decodes them: Decider reads one PNG per request; Winnow with a matching projector reads up to 16 ordered PNGs. Unsupported formats, too many images, images over the model/context limits, and models that read no images (`capabilities` lacks `vision`; refused before the model loads) return `422 INVALID_REQUEST` with the reason. |
+| `audio` | array of string | no | `[]` | Audio clips for a model whose projector has an audio encoder and whose `decision.json` opts in (`"llama": {"audio": true}`; Gemma 4 E2B/E4B fine-tunes on `winnow-v1`): a WAV, FLAC or MP3 file each, base64 or a base64 `data:` URL. The same item rules as `images`; not allowed without `state`. The runner mixes each clip to mono and resamples it to the encoder's rate (16 kHz; a 16 kHz file passes unchanged). At most 8 clips, 30 s each; they follow the images in the prompt. Undecodable files and longer clips return `422 INVALID_REQUEST` with the reason; so does audio for a model that reads none (`capabilities` lacks `audio`), before the model loads. Answers use the model's `audio` temperatures when its calibration has them ([§7.9](#79-post-apicreate), `media`). Ollaya-only. |
 | `keep_alive` | string \| number | no | `OLLAYA_KEEP_ALIVE` (`5m`) | [§6](#6-keep_alive) |
-| `extras` | array of string | no | `[]` | Closed set: `"laya"`. Each value adds a same-named object to every answer. Unknown values are `enum` issues. |
+| `extras` | array of string | no | `[]` | Closed set: `"laya"`, `"logits"`. Each value adds a same-named field to every answer. Unknown values are `enum` issues. |
 | `stream` | boolean | no | `false` | Reserved. `/api/decide` does not stream, and `true` is a `stream_unsupported` issue. It is rejected rather than ignored so that a streaming mode can be added later without changing what existing `stream: true` callers receive. |
 
-Native options are deliberately few. `keep_alive` is Ollama's lifecycle control. `images` carries
-what TypeSafe's schema has no field for; `/v1/*` stays TypeSafe-identical and takes no images. `extras` is how
+Native options are deliberately few. `keep_alive` is Ollama's lifecycle control. `images` and `audio` carry
+what TypeSafe's schema has no field for; `/v1/*` stays TypeSafe-identical and takes no images or audio. `extras` is how
 model-family outputs are exposed without redefining a TypeSafe field. There is no `options` object
 (Ollama's sampling parameters do not apply to decision models); one can be added later as an
 optional field.
@@ -551,6 +563,12 @@ With `"extras": ["laya"]`, every answer also carries:
 |---|---|---|
 | `laya.confidence` | number | laya's confidence: 1 − H(p)/ln K for `choice` and `score`, max(p, 1 − p) for `noul`. Namespaced so that it never redefines TypeSafe's `confidence`. |
 | `laya.act_probability` | number \| `null` | Probability that acting on this answer is appropriate, from the act head; `null` for models without one (`capabilities` lacks `act`) |
+
+With `"extras": ["logits"]`, every answer also carries:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `logits` | array of number | The model's option logits before the temperature, in option order: `criteria` order for `choice` and `score`, `[no, yes]` for `noul`. The probabilities are `softmax(logits / T)` with the model's temperature for the question's type and the request's media. `ollaya calibrate` fits `T` from these. |
 
 #### Example
 
@@ -852,7 +870,8 @@ Details of one local model.
 | `router` | object \| `null` | For a router: `strategy` (string, e.g. `script`), `default` (route name) and `routes` (route name → canonical model name). `null` otherwise. |
 | `details` | [details](#model-details) | |
 | `model_info` | object | Namespaced facts. `general.*` keys are stable: `general.architecture` (string), `general.languages` (array of string: the languages the model was trained and evaluated for, ISO 639-1 codes or `multilingual`; a model on a multilingual base may still read others), `general.source` (string). `<family>.*` keys are family-specific (e.g. `laya.context_length`, `laya.head_max_len`, `laya.encoder`, `laya.layout`). A router has `general.*` keys only. |
-| `capabilities` | array of string | Open set: `choice`, `score`, `noul` (question types), `act` (has an act head: `laya.act_probability` is non-null). For a router, the intersection of its targets' capabilities. |
+| `capabilities` | array of string | Open set: `choice`, `score`, `noul` (question types), `act` (has an act head: `laya.act_probability` is non-null), `vision` (reads `images`), `audio` (reads `audio`). For a router, the intersection of its targets' capabilities. |
+| `calibration` | object | The model's calibration layer as stored, in `/api/create`'s `calibration` shape ([§7.9](#79-post-apicreate)), possibly with more keys (`source`, `temperature_map`). Absent for a model without one. Ollaya-only. |
 | `modified_at` | string | As in `/api/tags` |
 | `digest` | string | Model digest, bare hex, as in `/api/tags`: the `<hex>` of `name@sha256:<hex>` ([§3](#3-model-names-and-resolution)). Since 0.13.0. |
 
@@ -953,7 +972,8 @@ Only the layers this host needs are downloaded (the precision variant chosen at 
 **Errors before the stream starts are ordinary HTTP errors.** The server fetches the manifest
 before sending the response head. So a name that does not parse (`422`), a model that is not in the
 registry (`404 MODEL_NOT_FOUND`: `model "laya:xl" not found in registry ollaya.dev`) and an
-unreachable registry (`502 REGISTRY_ERROR`) have real status codes, and `curl --fail` works. Ollama
+unreachable registry (`502 REGISTRY_ERROR`) have real status codes, and `curl --fail` works. So does
+`403 READ_ONLY` from a read-only server ([§14](#14-security)). Ollama
 instead streams these as error lines after `200`. Status codes matter to scripts, and Ollama
 clients handle both forms. By digest, the same goes for a digest the registry doesn't have
 (`404 MODEL_NOT_FOUND`: `model "laya:en@sha256:<hex>" not found in registry ollaya.dev: it has no
@@ -1028,8 +1048,9 @@ Response: `200` with an empty body, as in Ollama.
 curl -X DELETE http://localhost:11435/api/delete -d '{"model": "triage"}'
 ```
 
-Errors: `404 MODEL_NOT_FOUND` if the name does not exist, `409 OPERATION_IN_PROGRESS` while a pull
-or create writes it, `422 INVALID_REQUEST`, `500 STORAGE_ERROR`.
+Errors: `403 READ_ONLY` on a read-only server, `404 MODEL_NOT_FOUND` if the name does not exist,
+`409 OPERATION_IN_PROGRESS` while a pull or create writes it, `422 INVALID_REQUEST`,
+`500 STORAGE_ERROR`.
 
 **Idempotency.** The effect is idempotent: after one or many calls the model is gone. The *response*
 is not: a repeat gets `404`, as in Ollama. That `404` tells `ollaya rm lyaa` that the name was a
@@ -1054,8 +1075,9 @@ Response: `200` with an empty body.
 curl http://localhost:11435/api/copy -d '{"source": "laya:en", "destination": "my-guardrail"}'
 ```
 
-Errors: `404 MODEL_NOT_FOUND` (source), `409 OPERATION_IN_PROGRESS` (a pull or create writes the
-destination), `422 INVALID_REQUEST`, `500 STORAGE_ERROR`.
+Errors: `403 READ_ONLY` on a read-only server, `404 MODEL_NOT_FOUND` (source),
+`409 OPERATION_IN_PROGRESS` (a pull or create writes the destination), `422 INVALID_REQUEST`,
+`500 STORAGE_ERROR`.
 
 **Idempotency.** The final state depends only on the request, so repeats converge. **Safe to
 retry.** Copying a model onto itself is a no-op `200`.
@@ -1071,7 +1093,7 @@ it names, and sends their contents as JSON.
 | `model` | string | yes | – | Name to create ([§3](#3-model-names-and-resolution)) |
 | `from` | string | yes | – | Local base model, possibly a router. It must exist (`404`); it is never pulled. |
 | `questions` | object | no | inherited | Validated as in [§5.2](#52-question-schema) (1–256 questions); becomes the embedded schema |
-| `calibration` | object | no | inherited | `temperature`: array of up to 3 numbers (choice, score, noul). `temperature_by_options`: object of `"<type>:<2\|3-5\|6-10\|11+>"` → number. |
+| `calibration` | object | no | inherited | Replaces the base model's calibration. `temperature`: array of up to 3 numbers (choice, score, noul). `temperature_by_options`: object of `"<type>:<2\|3-5\|6-10\|11+>"` → number. `temperature_range`: `[min, max]` the temperatures are clamped to, `0 < min <= max` (default `[0.5, 5]`; the raw label logits of an LLM need more). `media`: object of `text`, `image`, `audio` or `image+audio` → a calibration of the same shape without `media`, applied to requests that carry exactly those media; it replaces `temperature` and `temperature_by_options` for them and keeps `temperature_range` unless it sets its own. Requests whose media have no entry use the top-level temperatures. |
 | `parameters` | object | no | inherited | Closed set: `precision` (`"fp16"` or `"fp32"`) pins one graph, which `from` must carry (`422` otherwise; most ONNX models carry only fp32). Other keys are `parameter` issues. |
 | `license` | string \| array of string | no | inherited | License text(s); several are joined with a blank line |
 | `description` | string | no | inherited | One line, shown by `/v1/models` and `ollaya show` |
@@ -1123,13 +1145,47 @@ curl http://localhost:11435/api/create -d '{
 {"status":"success"}
 ```
 
-Errors: `404 MODEL_NOT_FOUND` (`from`), `409 OPERATION_IN_PROGRESS`, `422 INVALID_REQUEST`,
-`500 STORAGE_ERROR`.
+Errors: `403 READ_ONLY` on a read-only server, `404 MODEL_NOT_FOUND` (`from`),
+`409 OPERATION_IN_PROGRESS`, `422 INVALID_REQUEST`, `500 STORAGE_ERROR`.
 
 **Idempotency.** Layers are content-addressed, so the same request produces the same manifest.
 Repeats converge, and it is **safe to retry**. A concurrent create or pull of the same name gets
 `409 OPERATION_IN_PROGRESS`: two definitions racing for one name are conflicting intents, and
 joining one would silently serve the other caller the wrong result ([§11](#11-idempotency-and-retries)).
+
+#### Calibrating a model
+
+`ollaya calibrate MODEL DATA.jsonl [-o calibration.json] [--eval TEST.jsonl]` fits a calibration on the
+model as installed (its file and quantization, the daemon's device). It sends every example to
+`/api/decide` with `"extras": ["logits"]`, groups the labelled questions by media (`text`, `image`,
+`audio`, `image+audio`) and question type, and fits one temperature per group by temperature scaling:
+the `T` that minimises the cross-entropy of `softmax(logits / T)` against the labels. The output is the
+model's calibration layer (from `/api/show`'s `calibration`) with a `media` entry per media in the data;
+types the data does not cover keep the temperatures that media used before, and an entry gets its own
+`temperature_range` when a fit falls outside the clamp range. `--eval` reports on held-out examples
+that are never fitted on. A Modelfile then bakes it in: `FROM MODEL` and `CALIBRATION calibration.json`.
+
+One example per line:
+
+```jsonl
+{"state": {"site": "garden"}, "questions": {"species": {"type": "choice", "instructions": "Which bird?", "criteria": {"Turdus merula": null, "Erithacus rubecula": null}}}, "audio": ["clips/0001.wav"], "labels": {"species": "Turdus merula"}}
+```
+
+| Field | Meaning |
+|---|---|
+| `state`, `questions` | As in `/api/decide` |
+| `images`, `audio` | File paths relative to the JSON Lines file, or base64 as `/api/decide` takes them |
+| `labels` | Question id → label; questions without one are not fitted. The option key (`choice`), the level index (`score`), `true`/`false` or a probability of yes (`noul`), or a probability per option in option order (any type: soft labels, normalised to sum to 1) |
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--min-samples` | 30 | Fewest questions a temperature is fitted from; smaller groups keep theirs |
+| `--by-options` | off | Also fit per option-count bucket (`temperature_by_options`) |
+| `--bins` | 10 | Equal-width confidence bins for the expected calibration error |
+| `--parallel` | 2 | Requests in flight |
+
+The report lists, per media and type, the number of questions, the temperature, the cross-entropy
+(NLL) and ECE before and after, and the accuracy against the label's top option.
 
 ### 7.10 `GET /api/ps`
 
@@ -1201,10 +1257,22 @@ Safe to retry.
 ### 7.11 Presets
 
 A preset is a named question set: `/api/decide` takes `preset` in place of `questions`, and
-`ollaya run --preset` takes its name. Eight presets are built in (`triage`, `email`, `guard`,
-`moderation`, `router`, `agent`, `decima-guard`, `decima-guard-web`); they cannot be changed or deleted. Custom presets live in the
+`ollaya run --preset` takes its name. Ten presets are built in (`triage`, `email`, `guard`,
+`moderation`, `router`, `agent`, `decima-guard`, `decima-guard-web`, `decima-guard-rag`,
+`decima-guard-output`); they cannot be changed or deleted. Custom presets live in the
 model store (`$OLLAYA_MODELS/presets/<name>.json`), so every client of the daemon sees the same
 ones. A custom preset is not a model: unlike a Modelfile's `QUESTIONS`, it works with any model.
+
+A preset may have a **state template** (`state`, as in Decima's presets): an object or array in which
+the string `"{text}"` marks where a plain-text state goes. With `preset`, a string state is put into
+it; an object or array state is used as it is. Its questions can then use `requires`
+([§5.2](#52-question-schema)): `decima-guard-rag` turns text into
+`{"user_task": "", "tool": "", "tool_result": "<text>"}` and asks only `indirect_injection`, while a
+state with `source`, `question` and `answer` gets `grounded`, and one with `user_request`, `tools` and
+`tool_call` gets `excessive_agency`. `decima-guard-output` puts text in `output` (`leak`), and takes
+`{"sink", "model_output"}` (`unsafe_for_sink`) or `{"user", "response"}` (`harmful`). The CLI, the
+MCP server and the desktop app apply a built-in preset's template themselves; the daemon applies a
+custom one's.
 
 Names are 1 to 64 characters of `a-z`, `0-9`, `-` and `_`, starting with a letter or digit. A bad
 name, or a built-in one on create, is a `422 INVALID_REQUEST` issue on `name`.
@@ -1234,7 +1302,8 @@ name, or a built-in one on create, is a `422 INVALID_REQUEST` issue on `name`.
 ```
 
 **`POST /api/presets/create`** creates a custom preset, or replaces the one with that name.
-`questions` follows [§5.2](#52-question-schema); `description` is optional. Response: `200` with an
+`questions` follows [§5.2](#52-question-schema); `description` and `state` (the state template, an
+object or array; anything else is a `value_error` on `state`) are optional. Response: `200` with an
 empty body.
 
 <!-- curl: CreatePresetRequest -->
@@ -1249,7 +1318,8 @@ curl http://localhost:11435/api/presets/create -d '{
 }'
 ```
 
-**`POST /api/presets/show`** returns one preset, built-in or custom, with its questions.
+**`POST /api/presets/show`** returns one preset, built-in or custom, with its questions and, when it
+has one, its `state` template.
 
 <!-- curl: PresetRequest -->
 ```shell
@@ -1278,7 +1348,8 @@ curl -X DELETE http://localhost:11435/api/presets/delete -d '{"name": "billing-c
 ```
 
 Errors: `404 NOT_FOUND` for a name no preset has (show, delete, and `preset` on `/api/decide`),
-`403 FORBIDDEN` for deleting a built-in preset, `422 INVALID_REQUEST`, `500 STORAGE_ERROR`.
+`403 FORBIDDEN` for deleting a built-in preset, `403 READ_ONLY` for create and delete on a read-only
+server, `422 INVALID_REQUEST`, `500 STORAGE_ERROR`.
 Create is idempotent (the same request leaves the same file); delete behaves like
 [`/api/delete`](#77-delete-apidelete): a repeat gets `404`.
 
@@ -1287,7 +1358,7 @@ Create is idempotent (the same request leaves the same file); delete behaves lik
 `POST /api/push`, `HEAD /api/blobs/:digest` and `POST /api/blobs/:digest` return
 `501 NOT_IMPLEMENTED`. The registry is static (manifests are files published with the site), so
 there is nothing to push to yet. The paths are reserved with Ollama's semantics, so adding them
-later changes nothing else.
+later changes nothing else. A read-only server answers their `POST` with `403 READ_ONLY`.
 
 ### 7.13 `GET /api/activity`
 
@@ -1518,7 +1589,13 @@ adds no measurable latency. Model-specific limits ([§5.3](#53-model-specific-li
 - **Load timeout.** A load that does not finish within `OLLAYA_LOAD_TIMEOUT` (default `5m`) fails.
   Every request waiting for it gets `500 MODEL_LOAD_FAILED`, and the next request retries the
   load.
-- **No inference timeout** on the server, as in Ollama. The client owns its deadline.
+- **Deadlines.** The server has no inference timeout of its own, as in Ollama: the client owns its
+  deadline. A client that sends `X-Ollaya-Timeout-Ms: <n>` on `/api/decide` or `/v1/*`
+  (milliseconds, counted from when the request arrives) lets the server skip work nobody waits
+  for: if the deadline passes while the request waits for a load, a slot or the runner's previous
+  forward pass, it gets `504 DEADLINE_EXCEEDED` and its forward pass never runs. A pass that has
+  started completes. The time is relative so that the check does not depend on the client's and
+  the server's clocks agreeing. A value that is not a whole number gets `422 INVALID_REQUEST`.
 - **Client cancellation** (the connection closes):
 
 | When | Effect |
@@ -1682,6 +1759,15 @@ Therefore:
   TypeSafe SDK already sends `Bearer $TYPESAFE_API_KEY`, and the `ollaya` CLI and `ollaya-api`
   client send `$OLLAYA_API_KEY`. This keeps the protection laya-app has today (`LAYA_TOKEN`) for
   the shared GPU deployment.
+- **`OLLAYA_READ_ONLY`.** The API key lets its holder do everything, pulls included. With
+  `OLLAYA_READ_ONLY=1` the server refuses every HTTP request that changes the model store with
+  `403 READ_ONLY`: `POST /api/pull`, `POST /api/create`, `POST /api/copy`, `DELETE /api/delete`,
+  `POST /api/presets/create`, `DELETE /api/presets/delete`, and `POST` on `/api/push` and
+  `/api/blobs/:digest`. Decisions, loading and unloading, and every read (`/api/tags`,
+  `/api/show`, `/api/ps`, `/api/presets`, `/api/version`, `/v1/models`) stay open. Models come
+  from the host: pull them with `ollaya pull` through a server without the variable on the same
+  `OLLAYA_MODELS`, and keep them loaded with `OLLAYA_PRELOAD`. The server logs at
+  start that it is read-only.
 - **Startup warning.** When the bind address is not loopback and `OLLAYA_API_KEY` is unset, the
   server logs a warning at startup. It does not refuse to start: containers bind `0.0.0.0` behind
   port mapping, as Ollama's image does.
@@ -1702,8 +1788,8 @@ Therefore:
 - **CORS headers.**
   - Preflight `OPTIONS` answers `204`.
   - Allowed request headers: `Authorization`, `Content-Type`, `Accept`, `User-Agent`,
-    `X-Requested-With`, `X-Request-Id`, `X-TypeSafe-SDK`, `X-TypeSafe-Runtime` and
-    `X-TypeSafe-Retry-Count`.
+    `X-Requested-With`, `X-Request-Id`, `X-TypeSafe-SDK`, `X-TypeSafe-Runtime`,
+    `X-TypeSafe-Retry-Count` and `X-Ollaya-Timeout-Ms`.
   - Exposed headers: `X-Request-Id`, `x-typesafe-request-id`, `Retry-After`,
     `X-Ollaya-Eval-Duration`, `X-Ollaya-Load-Duration` and `X-Ollaya-Total-Duration`.
 - **Host check.** When bound to a loopback address, the server rejects a `Host` header that is not
@@ -1720,8 +1806,8 @@ Therefore:
   limit bound the work one request can cause.
 - **Registry data is untrusted.** Every blob is verified against its sha256 before use, and
   manifests and JSON layers are validated when read.
-- **User data stays out of logs and errors.** `state` and question text are never logged, and are
-  not echoed in errors (no `input` in issues).
+- **User data stays out of logs and errors.** `state` and question text are never logged
+  ([Logs](#logs)), and are not echoed in errors (no `input` in issues).
 - **Internal errors** (`500 INTERNAL`) never include paths, stack traces or runner output. The
   server log has them under the request ID.
 
@@ -1734,6 +1820,7 @@ These are the variables that change API behaviour.
 | `OLLAYA_HOST` | `127.0.0.1:11435` | Server bind address; the client's target. `http://` is assumed if no scheme is given. A missing port means `11435` for `http` and `443` for `https`; an empty host means `127.0.0.1`. A path is kept as a prefix. With `127.0.0.1` or `localhost` the server also listens on `[::1]` at the same port, because Windows programs reach a WSL server at `localhost` over IPv6 first. |
 | `OLLAYA_API_KEY` | unset | Require `Authorization: Bearer <key>` ([§14](#14-security)); the client sends it |
 | `OLLAYA_ORIGINS` | unset | Extra allowed browser origins |
+| `OLLAYA_READ_ONLY` | unset | `1`, `true`, `yes` or `on` refuses pull, create, copy, delete and custom preset changes over HTTP with `403 READ_ONLY` ([§14](#14-security)); `0`, `false`, `no` or `off` turns it off. Any other value stops the daemon at start. |
 | `OLLAYA_KEEP_ALIVE` | `5m` | Default `keep_alive` ([§6](#6-keep_alive)) |
 | `OLLAYA_MAX_LOADED_MODELS` | `3` | Loaded-model limit |
 | `OLLAYA_DEVICE` | `auto` | Runner device: `auto` (MLX on the Apple GPU for models with an arch layer in builds with the `mlx` feature, else CUDA or ROCm if available, else CPU; on Windows, GGUF models without CUDA also use a discrete Vulkan GPU), `cpu`, `cuda`, `cuda:<n>`, `rocm`, `rocm:<n>` (GGUF only), `vulkan`, `vulkan:<n>` (GGUF only), `metal` |
@@ -1750,6 +1837,19 @@ These are the variables that change API behaviour.
 | `OLLAYA_PRELOAD` | unset | Models to load with `keep_alive: -1` right after start, in order, comma-separated (`laya:en,laya:multilingual`), so a restarted daemon is warm without a request. Until every one was tried, `GET /api/ready` answers `503` `Ollaya is loading models`; then `200` `Ollaya is ready`. A preloaded model stays loaded: a request without its own `keep_alive` does not start its unload clock, while an explicit `keep_alive`, `ollaya stop`, or room for another model at `OLLAYA_MAX_LOADED_MODELS` still unloads it; listing more models than that limit logs a warning at start. A model that fails to load is logged and loads on its first request instead. `GET /` stays the liveness check throughout, since the CLI uses it to find a running daemon. `GET /api/ready` needs no API key, so a load balancer's health check can read it. An invalid name stops the daemon at start. |
 
 The daemon reads these at startup. The packaged systemd service and the desktop app start `ollaya serve` with their own environment, so set them in the service's `Environment=` lines (or the app's launcher) rather than your shell.
+
+### Logs
+
+The daemon writes its log to stderr, or to `server.log` in `OLLAYA_LOG_DIR`. `OLLAYA_LOG` sets the levels. Each level adds to the levels above it:
+
+- `error` and `warn`: failures and fallbacks. Examples are a model that fails to preload, a runner that exits, a model that runs on the CPU because its GPU failed, and a custom preset file that does not parse (its name, the error kind, the line and the column). The warnings and errors of each runner also go here.
+- `info`: the start (address, version, model store) and the stop, and each model load (name, device, precision, load time) and unload.
+- `debug`: one line for each request (request ID, method, path, status, duration), and the rest of the runners' logs.
+- `trace`: the connections of the HTTP libraries.
+
+The log never holds request content at any level: no state, question text, options, images or audio. It holds names (models, presets) and request paths only. Three libraries can quote content in their own logs. The `ollaya` processes (the daemon, its runners and `ollaya mcp`) cap them, whatever `OLLAYA_LOG` asks: `tokenizers` at `warn`, the rejected bodies of `axum` off, and `rmcp` (the MCP server) at `info`. A runner drops the debug messages of llama.cpp, which can print each token of a request. A panic report shows its place, and its message only when the message is a literal.
+
+The HTTP test `logs_hold_no_request_content` in `crates/ollaya-server/tests/http.rs` keeps this true. It sends a marker in each content field to each route that takes content. The requests succeed, fail validation, are not JSON, name an unknown model, or make a runner fail. The test captures every line that the daemon writes at `info` and at `trace`, with its runners' stderr and its panics. It fails when a line holds a part of a marker, in any letter case or escaped form.
 
 ## 16. Verification checklist
 
