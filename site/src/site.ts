@@ -29,6 +29,21 @@ export const LOCAL_API = `http://localhost:${LOCAL_PORT}`
 export const COPYRIGHT_YEAR = 2026
 
 /**
+ * Ollaya Cloud on this host. Its dashboard and sign-in service answer under /dashboard (other Workers): the
+ * waitlist (src/pages/waitlist.tsx) and the header's Sign in. The site's own Worker answers under /api/cloud
+ * (worker/index.ts). The Turnstile site key is public; its widget allows this host only.
+ */
+export const CLOUD = {
+  waitlistApi: '/dashboard/api/auth/waitlist',
+  turnstileSiteKey: '0x4AAAAAAGT8hh-XNar3xgws',
+  signIn: '/dashboard/sign-in',
+  dashboard: '/dashboard',
+  // /try's first choice on Ollaya Cloud. Until the cloud engine has the other catalog models (Ege: from 28 Nov,
+  // 05:00 UTC), only coba:68m-ternary answers there; empty picks the page's own model.
+  tryModel: 'coba:68m-ternary',
+}
+
+/**
  * Visit counting with Open Analytics (open source, cookieless, no personal data), self-hosted at
  * oa.cobanov.run. `key` is the site's public tracking key (oa_pk_…); empty leaves the script out.
  * Its host must also be allowed in public/_headers (script-src and connect-src).
