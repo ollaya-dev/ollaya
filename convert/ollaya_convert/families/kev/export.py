@@ -36,11 +36,16 @@ from .layout import MAX_OPTIONS, SPECIAL
 
 INPUT_NAMES = ["prefix_ids", "branch_ids", "branch_job", "decide_pos", "opt_pos"]
 OUTPUT_NAMES = ["scores"]
-# Largest score gap between the unmerged-LoRA fork graph and upstream's merged model in fp32 (eager, CPU). Measured on
-# kev-0.8b, scores up to 4: 1.3e-5 on this export's rows and 1.1e-5 on a 740-token state. The fork adds under 1e-6 of that (the
-# same unmerged model in row form); the rest is rounding, because upstream merges the adapter into the weights and the
-# graph adds it after the matmul. 1e-4 leaves 8 times that for the larger tags, which were not measured.
-TOLERANCE = 1e-4
+# fp32, eager, CPU. The fork graph against the same unmerged graph in row form: both run the same chunks, so only the order
+# of the operations differs. Measured on kev-0.8b (scores up to 6): 6e-7 on the 164-token rows of this export, 7e-7 at 740
+# tokens and 1e-6 on five short rows, but 1.4e-5 at 5,420 tokens, so the bound fits the export's own short rows only.
+ROW_TOLERANCE = 1e-5
+# The fork graph against upstream's merged model: gap <= REL_TOLERANCE * max|score| + ABS_TOLERANCE. The graph adds the
+# LoRA after the matmul and upstream merges it into the weights, so the two differ by rounding, in proportion to the
+# scores. Measured on kev-0.8b: 1.3e-5 at max|score| 4.1 (the limit is 5.1e-5), 1.1e-5 at 3.3, 1.7e-5 at 5.8 and 1.4e-5 at
+# 6.0. The larger tags are not measured.
+REL_TOLERANCE = 1e-5
+ABS_TOLERANCE = 1e-5
 
 
 class KevGraph(torch.nn.Module):
@@ -53,19 +58,43 @@ class KevGraph(torch.nn.Module):
         hp, hb = self.trunk.fork(prefix_ids, branch_ids, branch_job)
         hd = gather_hidden(hp, hb, branch_job, decide_pos).float()   # [B, H]
         ho = gather_hidden(hp, hb, branch_job, opt_pos).float()      # [B, K, H]
+        return self.score(hd, ho)
+
+    def score(self, hd, ho):
+        """The pointer head: hidden states of the decide token [B, H] and of the option tokens [B, K, H] -> [B, K]."""
         q = self.head.q(hd)                           # [B, P]
         k = self.head.k(ho)                           # [B, K, P]
         return (k @ q.unsqueeze(-1)).squeeze(-1) * self.head.scale
 
 
-def check(got, want, fp16=False):
-    """The graph's scores against upstream's, one [k] tensor per row: the largest gap, which must stay below TOLERANCE.
-    The fp16 tags compute the trunk in half precision and have their own gate (ADR 0008), so they only print it."""
-    gap = max(float((g[:len(w)] - w).abs().max()) for g, w in zip(got, want))
-    print("eager graph vs upstream (unmerged vs merged LoRA): %.2e" % gap)
+def row_scores(graph, rows, pad):
+    """The graph's scores in row form, one [k] tensor per row ({"ids", "decide", "opts"}): the trunk over whole rows,
+    padded to a multiple of CHUNK, and the same head."""
+    T = -(-max(len(r["ids"]) for r in rows) // CHUNK) * CHUNK
+    h = graph.trunk(torch.tensor([r["ids"] + [pad] * (T - len(r["ids"])) for r in rows]))
+    return [graph.score(h[i, r["decide"]].float()[None], h[i, r["opts"]].float()[None])[0] for i, r in enumerate(rows)]
+
+
+def gap(scores, other):
+    """The largest absolute difference over the rows, on each row's first len(other) scores. A NaN counts as a gap."""
+    return torch.stack([(s[:len(o)] - o).abs().max() for s, o in zip(scores, other)]).max().item()
+
+
+def check(got, want, row, fp16=False):
+    """The graph's scores against two references, one [k] tensor per row: `row`, the same graph in row form, and `want`,
+    upstream's merged model. Raises AssertionError when the gap to `row` is over ROW_TOLERANCE, or the gap to `want` is
+    over REL_TOLERANCE * max|score| + ABS_TOLERANCE. It is no `assert`, so `python -O` keeps it. The fp16 tags compute
+    the trunk in half precision and have their own gate (ADR 0008), so they only print the gaps."""
+    fork, merged = gap(got, row), gap(got, want)
+    limit = REL_TOLERANCE * max(float(w.abs().max()) for w in want) + ABS_TOLERANCE
+    print("eager fork graph vs the same graph in row form: %.2e (limit %.0e); vs upstream (unmerged vs merged LoRA): "
+          "%.2e (limit %.2e)" % (fork, ROW_TOLERANCE, merged, limit))
     if not fp16:
-        assert gap < TOLERANCE, "fork graph differs from upstream by %.2e (limit %.0e)" % (gap, TOLERANCE)
-    return gap
+        if not fork <= ROW_TOLERANCE:
+            raise AssertionError("fork graph differs from its row form by %.2e (limit %.0e)" % (fork, ROW_TOLERANCE))
+        if not merged <= limit:
+            raise AssertionError("fork graph differs from upstream by %.2e (limit %.2e)" % (merged, limit))
+    return fork, merged
 
 
 def fork_args(rows, pad):
@@ -114,7 +143,8 @@ def export(slug, out_dir, run_dir, base_dir, fp16=False):
         half_trunk(graph.trunk)   # after the fp32 reference: the trunk shares upstream's modules; the head stays fp32
     with torch.no_grad():
         got = graph(*fork_args(rws, tok.pad_token_id))
-    check(got, want, fp16)
+        row = row_scores(graph, rws, tok.pad_token_id)
+    check(got, want, row, fp16)
 
     dyn, B = fork_shapes()
     K = torch.export.Dim("options", min=1, max=MAX_OPTIONS)

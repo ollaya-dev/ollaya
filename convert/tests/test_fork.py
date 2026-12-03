@@ -93,6 +93,14 @@ class ForkTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             export.check(graph, Tok())
 
+        def nan(*args):
+            hp, hb = fork(*args)
+            return hp, hb * float("nan")
+
+        graph.trunk.fork = nan
+        with self.assertRaises(AssertionError):  # a NaN gap fails too
+            export.check(graph, Tok())
+
     def test_kev_check_asserts(self):
         import contextlib
         import io
@@ -101,15 +109,50 @@ class ForkTest(unittest.TestCase):
 
         from ollaya_convert.families.kev import export
 
-        want = [torch.tensor([1.0, 2.0, 3.0]), torch.tensor([0.5, -1.0])]
-        padded = [torch.tensor([1.0, 2.0, 3.0, 9.0]), torch.tensor([0.5, -1.0, 9.0, 9.0])]  # the graph pads to k
-        off = [padded[0] + export.TOLERANCE * 2, padded[1]]
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(export.check(padded, want), 0.0)
-            with self.assertRaises(AssertionError):
-                export.check(off, want)
-            self.assertGreater(export.check(off, want, fp16=True), export.TOLERANCE)  # the fp16 tags have their own gate
+        want = [torch.tensor([1.0, 2.0, 3.0]), torch.tensor([0.5, -1.0])]  # max |score| 3: upstream limit 4e-5
+        shift = lambda scores, d: [s + d for s in scores]
+        pad = lambda scores: [torch.cat([s, torch.full((2,), 9.0)]) for s in scores]  # the graph pads each row to k
 
+        def check(got, want, row, **kw):
+            with contextlib.redirect_stdout(io.StringIO()):
+                return export.check(got, want, row, **kw)
+
+        self.assertEqual(check(pad(want), want, want), (0.0, 0.0))
+        # the same graph in row form: 5e-6 passes, 2e-5 does not
+        self.assertAlmostEqual(check(pad(want), want, shift(want, 5e-6))[0], 5e-6, places=7)
+        with self.assertRaisesRegex(AssertionError, "row form"):
+            check(pad(want), want, shift(want, 2e-5))
+        # upstream's merged model: 3e-5 is inside 1e-5 * 3 + 1e-5, 6e-5 is not
+        got = pad(shift(want, 3e-5))
+        self.assertAlmostEqual(check(got, want, shift(want, 3e-5))[1], 3e-5, places=7)
+        with self.assertRaisesRegex(AssertionError, "upstream"):
+            check(pad(shift(want, 6e-5)), want, shift(want, 6e-5))
+        # a NaN is a gap
+        nan = pad(want)
+        nan[0][0] = float("nan")
+        with self.assertRaises(AssertionError):
+            check(nan, want, want)
+        # the fp16 tags have their own gate: they only print
+        self.assertGreater(check(pad(shift(want, 6e-5)), want, shift(want, 6e-5), fp16=True)[1], 5e-5)
+
+    def test_checks_survive_python_dash_o(self):
+        """`python -O` drops `assert`, so the check of the kev export raises AssertionError itself (the decider check does too)."""
+        import subprocess
+        import sys
+
+        code = (
+            "import torch\n"
+            "from ollaya_convert.families.kev import export as kev\n"
+            "w = [torch.tensor([1.0, 2.0])]\n"
+            "try:\n"
+            "    kev.check([w[0] + 1], w, w)\n"
+            "except AssertionError:\n"
+            "    raise SystemExit(0)\n"
+            "raise SystemExit(1)\n"
+        )
+        done = subprocess.run([sys.executable, "-O", "-c", code], cwd=Path(__file__).resolve().parent.parent,
+                              capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr.decode()[-500:])
 
 if __name__ == "__main__":
     unittest.main()
