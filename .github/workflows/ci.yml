@@ -64,7 +64,7 @@ jobs:
     # links them. GitHub's macOS runners have no usable Metal GPU (runner-images#7085), so the GPU
     # tests (crates/ollaya-mlx/tests) and the Metal parity runs happen on a Mac by hand
     # (docs/decisions/0001-mlx-engine.md).
-    runs-on: macos-latest
+    runs-on: macos-15
     env:
       # MLX needs macOS 14; the binary says so only when rustc is told (its default is 11.0).
       MACOSX_DEPLOYMENT_TARGET: '14.0'
