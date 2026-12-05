@@ -1824,7 +1824,6 @@ name = "ollaya-registry"
 version = "0.18.0"
 dependencies = [
  "axum",
- "chrono",
  "dirs",
  "futures-util",
  "hex",
