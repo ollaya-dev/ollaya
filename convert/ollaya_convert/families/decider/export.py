@@ -67,7 +67,8 @@ def check(graph, tok):
         want = h @ graph.trunk.m.embed_tokens.weight[graph.label_ids].transpose(0, 1)
         got = graph(*map(torch.tensor, fork_rows(rows, tok.pad_token_id)), slot)
     gap = float((got - want).abs().max())
-    assert gap < TOLERANCE, "fork graph differs from the row trunk by %.2e (limit %.0e)" % (gap, TOLERANCE)
+    if not gap < TOLERANCE:  # also true for NaN; no `assert`, so `python -O` keeps the check
+        raise AssertionError("fork graph differs from the row trunk by %.2e (limit %.0e)" % (gap, TOLERANCE))
     return gap
 
 
