@@ -64,7 +64,7 @@ jobs:
     # links them. GitHub's macOS runners have no usable Metal GPU (runner-images#7085), so the GPU
     # tests (crates/ollaya-mlx/tests) and the Metal parity runs happen on a Mac by hand
     # (docs/decisions/0001-mlx-engine.md).
-    runs-on: macos-latest
+    runs-on: macos-15
     env:
       # MLX needs macOS 14; the binary says so only when rustc is told (its default is 11.0).
       MACOSX_DEPLOYMENT_TARGET: '14.0'
@@ -86,7 +86,8 @@ jobs:
         with:
           # MLX and mlx-c, built by crates/ollaya-mlx-sys/build.rs (about 4 minutes cold).
           path: ~/.cache/ollaya-mlx
-          key: ollaya-mlx-${{ hashFiles('crates/ollaya-mlx-sys/build.rs') }}
+          # The runner image is in the key: an MLX built with a newer macOS SDK does not link with an older one.
+          key: ollaya-mlx-macos-15-${{ hashFiles('crates/ollaya-mlx-sys/build.rs') }}
       - name: Metal toolchain
         # Xcode 26 ships the Metal compiler as a separate component.
         run: xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
