@@ -17,6 +17,10 @@
 //!   adapters (B, C: the same tensors at other scalings) are loaded and used between requests.
 
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::os::unix::fs::symlink as symlink_file;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_file;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -127,10 +131,10 @@ fn run(
     for e in std::fs::read_dir(model_dir)? {
         let e = e?;
         if e.file_name() != "arch.json" && e.path().is_file() {
-            std::os::unix::fs::symlink(e.path().canonicalize()?, merged_dir.join(e.file_name()))?;
+            symlink_file(e.path().canonicalize()?, merged_dir.join(e.file_name()))?;
         }
     }
-    std::os::unix::fs::symlink(
+    symlink_file(
         weights.canonicalize()?,
         merged_dir.join("adapter_model.safetensors"),
     )?;

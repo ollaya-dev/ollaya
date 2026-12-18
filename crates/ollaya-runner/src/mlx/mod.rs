@@ -449,7 +449,7 @@ enum DecoderBackbone {
 enum DecoderHead {
     /// The tied LM head at one position per row: no weights of its own.
     TiedRows,
-    Endpoint(heads::Endpoint),
+    Endpoint(Box<heads::Endpoint>),
     Pointer(heads::Pointer),
 }
 
@@ -537,7 +537,9 @@ impl MlxDecoder {
                 let d = arch.backbone.hidden_size();
                 let head = match &arch.head {
                     Head::TiedRows => DecoderHead::TiedRows,
-                    Head::Endpoint(h) => DecoderHead::Endpoint(heads::Endpoint::load(h, d, &t)?),
+                    Head::Endpoint(h) => {
+                        DecoderHead::Endpoint(Box::new(heads::Endpoint::load(h, d, &t)?))
+                    }
                     Head::Pointer(h) => DecoderHead::Pointer(heads::Pointer::load(h, d, &t)?),
                     other => {
                         return Err(Error::Model(format!(
